@@ -1,0 +1,716 @@
+#!/bin/sh
+# End-to-end mock test suite for openwrt-upgrader.sh v1.1.0 (POSIX dash / ash)
+# Проверяет:
+#  - синтаксис POSIX dash
+#  - kmod-* (kernel-dependent): GitHub Releases (sources.conf + auto apk info -w) + строгая проверка vermagic
+#  - негативный тест: отказ ДО прошивки при несовместимом vermagic ядра в kmod-*
+#  - userspace (kernel-independent): скачивание СТРОГО установленной версии (apk fetch pkg=ver, custom-apks, GitHub exact_version)
+#  - все 3 стадии (бэкап -> сборка -> прошивка -> offline установка -> 2-я перезагрузка -> аудит версий и конфигов)
+set -eu
+
+SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+UPGRADER="${SCRIPT_DIR}/openwrt-upgrader.sh"
+TEST_ROOT="$(mktemp -d)"
+trap 'rm -rf "${TEST_ROOT}"' EXIT
+
+MOCK_BIN="${TEST_ROOT}/mock_bin"
+FAKE_ETC="${TEST_ROOT}/etc"
+FAKE_BASE="${FAKE_ETC}/openwrt-upgrader"
+FAKE_TMP="${TEST_ROOT}/tmp"
+FAKE_BIN_LINK="${TEST_ROOT}/usr_sbin/openwrt-upgrader"
+MOCK_STATE="${TEST_ROOT}/mock_state"
+MOCK_GH_DIR="${TEST_ROOT}/mock_gh"
+
+mkdir -p "${MOCK_BIN}" "${FAKE_ETC}/config" "${FAKE_ETC}/init.d" "${FAKE_ETC}/rc.d" \
+         "${FAKE_ETC}/uci-defaults" "${FAKE_ETC}/apk/repositories.d" "${FAKE_ETC}/apk/keys" \
+         "${FAKE_TMP}" "${MOCK_STATE}" "${MOCK_GH_DIR}"
+
+# Фейковая OpenWrt 25.12.6
+cat > "${FAKE_ETC}/openwrt_release" <<'EOF'
+DISTRIB_ID='OpenWrt'
+DISTRIB_RELEASE='25.12.6'
+DISTRIB_REVISION='r33311-981c978eff'
+DISTRIB_TARGET='mediatek/filogic'
+DISTRIB_ARCH='aarch64_cortex-a53'
+EOF
+
+cat > "${FAKE_ETC}/sysupgrade.conf" <<'EOF'
+## User custom files
+/etc/custom-script.sh
+EOF
+printf '#!/bin/sh\necho hi\n' > "${FAKE_ETC}/custom-script.sh"
+
+printf 'config system\n\toption hostname Router\n' > "${FAKE_ETC}/config/system"
+printf 'config interface lan\n\toption proto static\n' > "${FAKE_ETC}/config/network"
+printf 'config dnsmasq\n\toption local /lan/\n' > "${FAKE_ETC}/config/dhcp"
+
+cat > "${FAKE_ETC}/apk/world" <<'EOF'
+base-files
+dnsmasq
+owut
+zapret=70.2-r1
+custom-vpn><Q1abc=
+gh-exact-tool
+kmod-amneziawg
+kmod-auto-gh
+EOF
+
+printf 'https://example.org/openwrt/25.12.6/packages.adb\n' > "${FAKE_ETC}/apk/repositories.d/customfeeds.list"
+printf 'PUBLIC KEY\n' > "${FAKE_ETC}/apk/keys/custom.pem"
+
+# Init-скрипты и включённые сервисы
+for s in network dnsmasq dropbear zapret; do
+    cat > "${FAKE_ETC}/init.d/${s}" <<EOF
+#!/bin/sh
+if [ "\$1" = "enable" ]; then
+    ln -sf "../init.d/${s}" "${FAKE_ETC}/rc.d/S50${s}"
+fi
+EOF
+    chmod 755 "${FAKE_ETC}/init.d/${s}"
+    ln -sf "../init.d/${s}" "${FAKE_ETC}/rc.d/S50${s}"
+done
+
+# Начальное состояние мока (пакет + точная версия)
+printf '25.12.6\n' > "${MOCK_STATE}/version"
+printf 'r33311-981c978eff\n' > "${MOCK_STATE}/revision"
+printf '6.12.112\n' > "${MOCK_STATE}/kernel"
+cat > "${MOCK_STATE}/installed_pkgs" <<'EOF'
+base-files 1640-r1
+dnsmasq 2.92-r1
+dropbear 2026.90-r1
+libcustom 1.0-r1
+owut 2026.11.08-r1
+zapret 70.2-r1
+custom-vpn 2.1-r1
+gh-exact-tool 1.4.0-r1
+kmod-amneziawg 6.12.112.1.0.20260101-r1
+kmod-auto-gh 6.12.112.0.5-r1
+EOF
+printf 'network\ndnsmasq\ndropbear\nzapret\n' > "${MOCK_STATE}/running_svcs"
+
+# --- Подготовка моковых GitHub Releases JSON и .apk ассетов ---
+# 1. Slava-Shchipunov/awg-openwrt (содержит старый 25.12.6, .ipk, x86_64 и правильный 25.12.7 mediatek_filogic .apk)
+cat > "${MOCK_GH_DIR}/releases_Slava-Shchipunov_awg-openwrt.json" <<'JSON'
+[
+  {
+    "tag_name": "v25.12.7",
+    "name": "OpenWrt 25.12.7",
+    "assets": [
+      {
+        "name": "kmod-amneziawg_25.12.7_6.12.115_x86_64.apk",
+        "browser_download_url": "https://mock.gh/dl/kmod-amneziawg_25.12.7_6.12.115_x86_64.apk"
+      },
+      {
+        "name": "kmod-amneziawg_25.12.7_6.12.115_mediatek_filogic.ipk",
+        "browser_download_url": "https://mock.gh/dl/kmod-amneziawg_25.12.7_6.12.115_mediatek_filogic.ipk"
+      },
+      {
+        "name": "kmod-amneziawg_25.12.7_6.12.115_mediatek_filogic_aarch64_cortex-a53.apk",
+        "browser_download_url": "https://mock.gh/dl/kmod-amneziawg_25.12.7_6.12.115_mediatek_filogic_aarch64_cortex-a53.apk"
+      }
+    ]
+  },
+  {
+    "tag_name": "v25.12.6",
+    "name": "OpenWrt 25.12.6",
+    "assets": [
+      {
+        "name": "kmod-amneziawg_25.12.6_6.12.112_mediatek_filogic_aarch64_cortex-a53.apk",
+        "browser_download_url": "https://mock.gh/dl/kmod-amneziawg_25.12.6_6.12.112_mediatek_filogic_aarch64_cortex-a53.apk"
+      }
+    ]
+  }
+]
+JSON
+
+# 2. vendor/auto-kmod (обнаруживается автоматически через apk info -w)
+cat > "${MOCK_GH_DIR}/releases_vendor_auto-kmod.json" <<'JSON'
+[
+  {
+    "tag_name": "openwrt-25.12.7",
+    "name": "25.12.7",
+    "assets": [
+      {
+        "name": "kmod-auto-gh-6.12.115-r1-mediatek-filogic-aarch64_cortex-a53.apk",
+        "browser_download_url": "https://mock.gh/dl/kmod-auto-gh-6.12.115-r1-mediatek-filogic-aarch64_cortex-a53.apk"
+      }
+    ]
+  }
+]
+JSON
+
+# 3. vendor/gh-exact-tool (имеет и новую 1.5.0, и установленную 1.4.0 — должен выбрать 1.4.0!)
+cat > "${MOCK_GH_DIR}/releases_vendor_gh-exact-tool.json" <<'JSON'
+[
+  {
+    "tag_name": "v1.5.0",
+    "name": "v1.5.0",
+    "assets": [
+      {
+        "name": "gh-exact-tool-1.5.0-r1-aarch64_cortex-a53.apk",
+        "browser_download_url": "https://mock.gh/dl/gh-exact-tool-1.5.0-r1-aarch64_cortex-a53.apk"
+      }
+    ]
+  },
+  {
+    "tag_name": "v1.4.0",
+    "name": "v1.4.0",
+    "assets": [
+      {
+        "name": "gh-exact-tool-1.4.0-r1-aarch64_cortex-a53.apk",
+        "browser_download_url": "https://mock.gh/dl/gh-exact-tool-1.4.0-r1-aarch64_cortex-a53.apk"
+      }
+    ]
+  }
+]
+JSON
+
+# 4. vendor/bad-kmod (несовместимый vermagic ядра — для негативного теста)
+cat > "${MOCK_GH_DIR}/releases_vendor_bad-kmod.json" <<'JSON'
+[
+  {
+    "tag_name": "v25.12.7",
+    "name": "v25.12.7",
+    "assets": [
+      {
+        "name": "kmod-bad-vermagic_25.12.7_6.12.115_mediatek_filogic.apk",
+        "browser_download_url": "https://mock.gh/dl/kmod-bad-vermagic_25.12.7_6.12.115_mediatek_filogic.apk"
+      }
+    ]
+  }
+]
+JSON
+
+# Генерируем фейковые .apk файлы с встроенными метаданными (которые читает наш мок `apk adbdump`)
+cat > "${MOCK_GH_DIR}/kmod-amneziawg_25.12.7_6.12.115_mediatek_filogic_aarch64_cortex-a53.apk" <<'EOF'
+name: kmod-amneziawg
+version: 6.12.115.1.0.20260301-r1
+arch: aarch64_cortex-a53
+depends:
+  - kernel=6.12.115~deadbeef-r1
+EOF
+
+cat > "${MOCK_GH_DIR}/kmod-auto-gh-6.12.115-r1-mediatek-filogic-aarch64_cortex-a53.apk" <<'EOF'
+name: kmod-auto-gh
+version: 6.12.115.0.6-r1
+arch: aarch64_cortex-a53
+depends:
+  - kernel=6.12.115~deadbeef-r1
+EOF
+
+cat > "${MOCK_GH_DIR}/gh-exact-tool-1.4.0-r1-aarch64_cortex-a53.apk" <<'EOF'
+name: gh-exact-tool
+version: 1.4.0-r1
+arch: aarch64_cortex-a53
+depends:
+  - libc
+EOF
+
+cat > "${MOCK_GH_DIR}/kmod-bad-vermagic_25.12.7_6.12.115_mediatek_filogic.apk" <<'EOF'
+name: kmod-bad-vermagic
+version: 6.12.115.0.1-r1
+arch: aarch64_cortex-a53
+depends:
+  - kernel=6.12.115~WRONGHASH-r1
+EOF
+
+# --- Мок curl (обрабатывает GitHub API и скачивание ассетов) ---
+cat > "${MOCK_BIN}/curl" <<EOF
+#!/bin/sh
+OUT=""
+URL=""
+while [ \$# -gt 0 ]; do
+    case "\$1" in
+        -o) OUT="\$2"; shift 2 ;;
+        -H|--connect-timeout|--max-time) shift 2 ;;
+        -*) shift ;;
+        *) URL="\$1"; shift ;;
+    esac
+done
+
+case "\$URL" in
+    *"/repos/Slava-Shchipunov/awg-openwrt/releases"*)
+        cp "${MOCK_GH_DIR}/releases_Slava-Shchipunov_awg-openwrt.json" "\$OUT"
+        exit 0
+        ;;
+    *"/repos/vendor/auto-kmod/releases"*)
+        cp "${MOCK_GH_DIR}/releases_vendor_auto-kmod.json" "\$OUT"
+        exit 0
+        ;;
+    *"/repos/vendor/gh-exact-tool/releases"*)
+        cp "${MOCK_GH_DIR}/releases_vendor_gh-exact-tool.json" "\$OUT"
+        exit 0
+        ;;
+    *"/repos/vendor/bad-kmod/releases"*)
+        cp "${MOCK_GH_DIR}/releases_vendor_bad-kmod.json" "\$OUT"
+        exit 0
+        ;;
+    https://mock.gh/dl/*)
+        bn="\$(basename "\$URL")"
+        if [ -f "${MOCK_GH_DIR}/\${bn}" ]; then
+            cp "${MOCK_GH_DIR}/\${bn}" "\$OUT"
+            exit 0
+        fi
+        exit 1
+        ;;
+    *)
+        exit 1
+        ;;
+esac
+EOF
+chmod +x "${MOCK_BIN}/curl"
+
+# --- Мок jsonfilter ---
+cat > "${MOCK_BIN}/jsonfilter" <<'EOF'
+#!/usr/bin/env python3
+import json, re, sys
+
+args = sys.argv[1:]
+inp = None
+expr = None
+i = 0
+while i < len(args):
+    if args[i] == "-i":
+        inp = args[i+1]; i += 2
+    elif args[i] == "-e":
+        expr = args[i+1]; i += 2
+    else:
+        i += 1
+
+with open(inp) as f:
+    data = json.load(f)
+
+cur = data
+# Поддержка @.a.b и @.manifest["kernel"]
+tokens = re.findall(r'\["([^"]+)"\]|\.([^.\[]+)', expr.lstrip("@"))
+for t in tokens:
+    key = t[0] or t[1]
+    if isinstance(cur, dict) and key in cur:
+        cur = cur[key]
+    else:
+        sys.exit(1)
+
+if isinstance(cur, (dict, list)):
+    print(json.dumps(cur))
+else:
+    print(cur)
+EOF
+chmod +x "${MOCK_BIN}/jsonfilter"
+
+# --- Мок ubus ---
+cat > "${MOCK_BIN}/ubus" <<EOF
+#!/bin/sh
+STATE="${MOCK_STATE}"
+if [ "\$1" = "list" ]; then
+    printf 'system\nservice\nnetwork.interface\nnetwork.wireless\n'
+    exit 0
+fi
+if [ "\$1" = "call" ] && [ "\$2" = "system" ] && [ "\$3" = "board" ]; then
+    V="\$(cat "\${STATE}/version")"
+    R="\$(cat "\${STATE}/revision")"
+    K="\$(cat "\${STATE}/kernel")"
+    cat <<JSON
+{
+  "kernel": "\${K}",
+  "hostname": "Router",
+  "model": "GL.iNet GL-MT6000",
+  "board_name": "glinet,gl-mt6000",
+  "release": {
+    "distribution": "OpenWrt",
+    "version": "\${V}",
+    "revision": "\${R}",
+    "target": "mediatek/filogic"
+  }
+}
+JSON
+    exit 0
+fi
+if [ "\$1" = "call" ] && [ "\$2" = "service" ] && [ "\$3" = "list" ]; then
+    printf '{\n'
+    first=1
+    while IFS= read -r svc; do
+        [ -n "\$svc" ] || continue
+        [ "\$first" -eq 0 ] && printf ',\n'
+        first=0
+        printf '\t"%s": {\n\t\t"instances": {\n\t\t\t"main": {\n\t\t\t\t"running": true\n\t\t\t}\n\t\t}\n\t}' "\$svc"
+    done < "\${STATE}/running_svcs"
+    printf '\n}\n'
+    exit 0
+fi
+if [ "\$1" = "call" ] && [ "\$2" = "network.interface" ] && [ "\$3" = "dump" ]; then
+    cat <<'JSON'
+{
+  "interface": [
+    { "interface": "lan", "up": true, "proto": "static", "ipv4-address": [{"address": "192.168.1.1"}] },
+    { "interface": "wan", "up": true, "proto": "dhcp", "ipv4-address": [{"address": "203.0.113.10"}] }
+  ]
+}
+JSON
+    exit 0
+fi
+if [ "\$1" = "call" ] && [ "\$2" = "network.wireless" ] && [ "\$3" = "status" ]; then
+    cat <<'JSON'
+{
+  "radio0": { "up": true, "disabled": false, "interfaces": [{"section": "default_radio0"}] }
+}
+JSON
+    exit 0
+fi
+EOF
+chmod +x "${MOCK_BIN}/ubus"
+
+# --- Мок uci ---
+cat > "${MOCK_BIN}/uci" <<EOF
+#!/bin/sh
+if [ "\$1" = "show" ]; then
+    if [ -n "\${2:-}" ]; then
+        [ -f "${FAKE_ETC}/config/\$2" ] || exit 1
+        printf '%s.@section[0]=section\n' "\$2"
+    else
+        printf 'dhcp.@dnsmasq[0].local='\''/lan/'\''\n'
+        printf 'network.lan.proto='\''static'\''\n'
+        printf 'system.@system[0].hostname='\''Router'\''\n'
+        [ -f "${MOCK_STATE}/uci_extra" ] && cat "${MOCK_STATE}/uci_extra"
+    fi
+fi
+EOF
+chmod +x "${MOCK_BIN}/uci"
+
+# --- Мок apk (поддержка --print-arch, info -w, info -R, adbdump, fetch pkg=ver) ---
+cat > "${MOCK_BIN}/apk" <<EOF
+#!/bin/sh
+STATE="${MOCK_STATE}"
+case "\$1" in
+    --print-arch)
+        printf 'aarch64_cortex-a53\n'
+        exit 0
+        ;;
+    adbdump)
+        cat "\$2"
+        exit 0
+        ;;
+    info)
+        if [ "\${2:-}" = "-e" ]; then
+            awk -v p="\$3" '\$1 == p { found=1; exit } END { exit(found ? 0 : 1) }' "\${STATE}/installed_pkgs"
+            exit \$?
+        elif [ "\${2:-}" = "-w" ]; then
+            case "\$3" in
+                kmod-auto-gh)
+                    printf 'kmod-auto-gh webpage:\nhttps://github.com/vendor/auto-kmod\n'
+                    ;;
+                gh-exact-tool)
+                    printf 'gh-exact-tool webpage:\nhttps://github.com/vendor/gh-exact-tool\n'
+                    ;;
+                kmod-bad-vermagic)
+                    printf 'kmod-bad-vermagic webpage:\nhttps://github.com/vendor/bad-kmod\n'
+                    ;;
+                *)
+                    printf '%s webpage:\nhttps://example.org/\n' "\$3"
+                    ;;
+            esac
+        elif [ "\${2:-}" = "-R" ]; then
+            case "\$3" in
+                zapret)
+                    printf 'zapret-70.2-r1 depends on:\nlibc\nlibcustom\nso:libm.so\n'
+                    ;;
+                kmod-*)
+                    printf '%s depends on:\nkernel=6.12.112~oldvermagic-r1\n' "\$3"
+                    ;;
+                *)
+                    printf '%s depends on:\nlibc\n' "\$3"
+                    ;;
+            esac
+        else
+            awk '{ print \$1 }' "\${STATE}/installed_pkgs"
+        fi
+        ;;
+    list)
+        cat "\${STATE}/installed_pkgs"
+        ;;
+    update)
+        printf 'OK: updated\n'
+        ;;
+    fetch)
+        shift
+        out="."
+        while [ \$# -gt 0 ]; do
+            case "\$1" in
+                --output|-o) out="\$2"; shift 2 ;;
+                --repositories-file) shift 2 ;;
+                --allow-untrusted) shift ;;
+                *) spec="\$1"; shift ;;
+            esac
+        done
+        # Проверяем точный запрос pkg=ver (имитируем, что zapret=70.2-r1 и libcustom=1.0-r1 есть в фиде)
+        case "\$spec" in
+            zapret=70.2-r1)
+                cat > "\${out}/zapret-70.2-r1.apk" <<'APK'
+name: zapret
+version: 70.2-r1
+arch: aarch64_cortex-a53
+depends:
+  - libc
+  - libcustom
+APK
+                exit 0
+                ;;
+            zapret)
+                # Если бы скрипт НЕ передал =70.2-r1, фид отдал бы более новую 71.0-r1!
+                cat > "\${out}/zapret-71.0-r1.apk" <<'APK'
+name: zapret
+version: 71.0-r1
+arch: aarch64_cortex-a53
+APK
+                exit 0
+                ;;
+            libcustom=1.0-r1|libcustom)
+                cat > "\${out}/libcustom-1.0-r1.apk" <<'APK'
+name: libcustom
+version: 1.0-r1
+arch: aarch64_cortex-a53
+APK
+                exit 0
+                ;;
+            *)
+                exit 1
+                ;;
+        esac
+        ;;
+    add)
+        shift
+        while [ \$# -gt 0 ]; do
+            case "\$1" in
+                --no-network|--allow-untrusted|--update-cache|-U) shift ;;
+                *.apk)
+                    p="\$(awk '/^name:/ { print \$2; exit }' "\$1")"
+                    v="\$(awk '/^version:/ { print \$2; exit }' "\$1")"
+                    [ -n "\$p" ] || p="\$(basename "\$1" | sed 's/[-_][0-9].*//')"
+                    [ -n "\$v" ] || v="1.0-r1"
+                    awk -v p="\$p" '\$1 != p { print }' "\${STATE}/installed_pkgs" > "\${STATE}/installed_pkgs.tmp"
+                    printf '%s %s\n' "\$p" "\$v" >> "\${STATE}/installed_pkgs.tmp"
+                    mv "\${STATE}/installed_pkgs.tmp" "\${STATE}/installed_pkgs"
+                    shift
+                    ;;
+                *)
+                    printf '%s 1.0-r1\n' "\$1" >> "\${STATE}/installed_pkgs"
+                    shift
+                    ;;
+            esac
+        done
+        exit 0
+        ;;
+esac
+EOF
+chmod +x "${MOCK_BIN}/apk"
+
+# --- Мок sysupgrade ---
+cat > "${MOCK_BIN}/sysupgrade" <<EOF
+#!/bin/sh
+case "\$1" in
+    --create-backup|-b)
+        tar -czf "\$2" -C "${FAKE_ETC}" config sysupgrade.conf
+        ;;
+    -l|--list-backup)
+        printf '%s/config/system\n' "${FAKE_ETC}"
+        printf '%s/config/network\n' "${FAKE_ETC}"
+        printf '%s/custom-script.sh\n' "${FAKE_ETC}"
+        if grep -q "${FAKE_BASE}" "${FAKE_ETC}/sysupgrade.conf" 2>/dev/null; then
+            printf '%s/openwrt-upgrader.sh\n' "${FAKE_BASE}"
+            printf '%s/state/status.env\n' "${FAKE_BASE}"
+        fi
+        ;;
+esac
+EOF
+chmod +x "${MOCK_BIN}/sysupgrade"
+
+# --- Мок owut ---
+cat > "${MOCK_BIN}/owut" <<EOF
+#!/bin/sh
+SUB="\$1"
+shift || true
+REMOVE=""
+IMAGE="${FAKE_TMP}/firmware.bin"
+while [ \$# -gt 0 ]; do
+    case "\$1" in
+        --version) printf 'owut 2026.11.08\n'; exit 0 ;;
+        --remove|-r) REMOVE="\$2"; shift 2 ;;
+        --image|-i) IMAGE="\$2"; shift 2 ;;
+        --version-to|-V|--add|-a|--ignored-defaults|--ignored-changes|--rootfs-size) shift 2 ;;
+        *) shift ;;
+    esac
+done
+
+ESC="\$(printf '\033')"
+case "\$SUB" in
+    check)
+        printf 'Version-from 25.12.6 r33311-981c978eff (kernel 6.12.112)\n'
+        printf 'Version-to   25.12.7 r33400-abcdef1234 (kernel 6.12.115)\n'
+        if [ -z "\$REMOVE" ]; then
+            printf '%s[31mzapret%s[0m   70.2-r1  missing to-version\n' "\$ESC" "\$ESC"
+            printf '%s[31mcustom-vpn%s[0m 2.1-r1 missing to-version\n' "\$ESC" "\$ESC"
+            printf '%s[31mgh-exact-tool%s[0m 1.4.0-r1 missing to-version\n' "\$ESC" "\$ESC"
+            printf '%s[31mkmod-amneziawg%s[0m 6.12.112.1.0.20260101-r1 missing to-version\n' "\$ESC" "\$ESC"
+            printf '%s[31mkmod-auto-gh%s[0m 6.12.112.0.5-r1 missing to-version\n' "\$ESC" "\$ESC"
+            if [ -f "${MOCK_STATE}/enable_bad_kmod" ]; then
+                printf '%s[31mkmod-bad-vermagic%s[0m 6.12.112.0.1-r1 missing to-version\n' "\$ESC" "\$ESC"
+            fi
+            printf 'packages missing in target version, DO NOT UPGRADE!\n'
+            exit 1
+        fi
+        printf '18 packages are out-of-date\n'
+        printf 'It is safe to proceed with an upgrade\n'
+        exit 0
+        ;;
+    download)
+        printf 'Building image on ASU server...\n'
+        printf 'FAKE_FIRMWARE_25_12_7\n' > "\$IMAGE"
+        cat > "${FAKE_TMP}/firmware-manifest.json" <<'JSON'
+{
+  "version_number": "25.12.7",
+  "version_code": "r33400-abcdef1234",
+  "manifest": {
+    "base-files": "1650-r1",
+    "dnsmasq": "2.93-r1",
+    "dropbear": "2026.91-r1",
+    "kernel": "6.12.115~deadbeef-r1",
+    "libc": "1.2.5-r1",
+    "owut": "2026.11.08-r1"
+  }
+}
+JSON
+        sha256sum "\$IMAGE" > "${FAKE_TMP}/firmware.sha256sums"
+        exit 0
+        ;;
+    verify)
+        [ -s "\$IMAGE" ] || exit 1
+        printf 'Checks complete, image is valid.\n'
+        exit 0
+        ;;
+    install)
+        printf 'Installing %s and rebooting...\n' "\$IMAGE"
+        printf '1\n' > "${MOCK_STATE}/flashed"
+        exit 0
+        ;;
+esac
+EOF
+chmod +x "${MOCK_BIN}/owut"
+
+# --- Моки сети / логов ---
+cat > "${MOCK_BIN}/ping" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat > "${MOCK_BIN}/nslookup" <<'EOF'
+#!/bin/sh
+printf 'Address: 139.59.209.225\n'
+exit 0
+EOF
+cat > "${MOCK_BIN}/ip" <<'EOF'
+#!/bin/sh
+printf 'default via 203.0.113.1 dev wan\n'
+EOF
+cat > "${MOCK_BIN}/logread" <<'EOF'
+#!/bin/sh
+printf 'Mon Dec 21 21:40:00 2026 daemon.info procd: - init complete -\n'
+EOF
+chmod +x "${MOCK_BIN}/ping" "${MOCK_BIN}/nslookup" "${MOCK_BIN}/ip" "${MOCK_BIN}/logread"
+
+export PATH="${MOCK_BIN}:${PATH}"
+export UPGRADER_BASE_DIR="${FAKE_BASE}"
+export UPGRADER_ETC_DIR="${FAKE_ETC}"
+export UPGRADER_TMP_DIR="${FAKE_TMP}"
+export UPGRADER_BIN_LINK="${FAKE_BIN_LINK}"
+export UPGRADER_SKIP_ROOT_CHECK=1
+export UPGRADER_DRY_REBOOT=1
+
+echo "=== [TEST 0] POSIX dash syntax check ==="
+${TEST_SHELL:-/bin/dash} -n "${UPGRADER}"
+echo "PASS: syntax clean under ${TEST_SHELL:-/bin/dash}"
+
+echo "=== [TEST 1] install (creates config.env & sources.conf) ==="
+${TEST_SHELL:-/bin/dash} "${UPGRADER}" install
+[ -f "${FAKE_BASE}/sources.conf" ]
+[ -f "${FAKE_BASE}/config.env" ]
+echo "PASS: install"
+
+cat > "${FAKE_BASE}/config.env" <<'EOF'
+BOOT_SETTLE_DELAY=0
+AUDIT_SETTLE_DELAY=0
+WAN_WAIT_TIMEOUT=5
+MIN_FREE_TMP_KB=1
+MIN_FREE_FLASH_KB=1
+EOF
+
+# Добавляем правило в sources.conf для kmod-amneziawg
+printf 'kmod-amneziawg | github | Slava-Shchipunov/awg-openwrt\n' >> "${FAKE_BASE}/sources.conf"
+
+# Кладём custom-vpn версии 2.1-r1 (установленной) и 2.2-r1 (более новой) в custom-apks -> должен выбрать 2.1-r1!
+cat > "${FAKE_BASE}/custom-apks/custom-vpn-2.1-r1.apk" <<'EOF'
+name: custom-vpn
+version: 2.1-r1
+arch: aarch64_cortex-a53
+EOF
+cat > "${FAKE_BASE}/custom-apks/custom-vpn-2.2-r1.apk" <<'EOF'
+name: custom-vpn
+version: 2.2-r1
+arch: aarch64_cortex-a53
+EOF
+
+echo "=== [TEST 2] Negative test: incompatible kmod vermagic MUST abort BEFORE flashing ==="
+touch "${MOCK_STATE}/enable_bad_kmod"
+if ${TEST_SHELL:-/bin/dash} "${FAKE_BASE}/openwrt-upgrader.sh" start --yes -V 25.12.7; then
+    echo "FAIL: should have aborted on bad vermagic!"
+    exit 1
+fi
+[ ! -f "${MOCK_STATE}/flashed" ]
+rm -f "${MOCK_STATE}/enable_bad_kmod"
+echo "PASS: bad vermagic kmod rejected BEFORE flashing"
+
+echo "=== [TEST 3] start --dry-run (kmod from GitHub + auto GitHub + exact userspace versions) ==="
+${TEST_SHELL:-/bin/dash} "${FAKE_BASE}/openwrt-upgrader.sh" start --dry-run -V 25.12.7
+[ ! -f "${MOCK_STATE}/flashed" ]
+# Проверяем, что скачались нужные файлы:
+[ -f "${FAKE_BASE}/packages/kmod-amneziawg_25.12.7_6.12.115_mediatek_filogic_aarch64_cortex-a53.apk" ]
+[ -f "${FAKE_BASE}/packages/kmod-auto-gh-6.12.115-r1-mediatek-filogic-aarch64_cortex-a53.apk" ]
+[ -f "${FAKE_BASE}/packages/zapret-70.2-r1.apk" ]
+[ ! -f "${FAKE_BASE}/packages/zapret-71.0-r1.apk" ]
+[ -f "${FAKE_BASE}/packages/libcustom-1.0-r1.apk" ]
+[ -f "${FAKE_BASE}/packages/custom-vpn-2.1-r1.apk" ]
+[ ! -f "${FAKE_BASE}/packages/custom-vpn-2.2-r1.apk" ]
+[ -f "${FAKE_BASE}/packages/gh-exact-tool-1.4.0-r1-aarch64_cortex-a53.apk" ]
+echo "PASS: kernel packages resolved for 25.12.7/6.12.115 & userspace packages pinned to exact installed versions!"
+
+echo "=== [TEST 4] start --yes -> Reboot #1 -> resume (Stage 2) -> Reboot #2 -> resume (Stage 3) ==="
+${TEST_SHELL:-/bin/dash} "${FAKE_BASE}/openwrt-upgrader.sh" start --yes -V 25.12.7
+[ -f "${MOCK_STATE}/flashed" ]
+
+# Имитируем загрузку новой 25.12.7 прошивки (отложенные пакеты ещё не стоят)
+printf '25.12.7\n' > "${MOCK_STATE}/version"
+printf 'r33400-abcdef1234\n' > "${MOCK_STATE}/revision"
+printf '6.12.115\n' > "${MOCK_STATE}/kernel"
+cat > "${MOCK_STATE}/installed_pkgs" <<'EOF'
+base-files 1650-r1
+dnsmasq 2.93-r1
+dropbear 2026.91-r1
+owut 2026.11.08-r1
+EOF
+rm -f "${FAKE_ETC}/rc.d/S50zapret"
+
+${TEST_SHELL:-/bin/dash} "${FAKE_BASE}/openwrt-upgrader.sh" resume
+grep -q "STAGE='POST_INSTALL_AUDIT'" "${FAKE_BASE}/state/status.env"
+grep -q "INSTALLED_EXTRA_COUNT='6'" "${FAKE_BASE}/state/status.env"
+
+# Имитируем 2-ю перезагрузку -> аудит
+${TEST_SHELL:-/bin/dash} "${FAKE_BASE}/openwrt-upgrader.sh" resume
+grep -q "STAGE='COMPLETED'" "${FAKE_BASE}/state/status.env"
+
+REPORT="$(${TEST_SHELL:-/bin/dash} "${FAKE_BASE}/openwrt-upgrader.sh" report)"
+printf '%s\n' "${REPORT}"
+printf '%s\n' "${REPORT}" | grep -q 'Модуль ядра установлен под новое ядро: kmod-amneziawg'
+printf '%s\n' "${REPORT}" | grep -q 'Модуль ядра установлен под новое ядро: kmod-auto-gh'
+printf '%s\n' "${REPORT}" | grep -q 'Отложенный пакет установлен в исходной версии: zapret (70.2-r1'
+printf '%s\n' "${REPORT}" | grep -q 'Отложенный пакет установлен в исходной версии: custom-vpn (2.1-r1'
+printf '%s\n' "${REPORT}" | grep -q 'Отложенный пакет установлен в исходной версии: gh-exact-tool (1.4.0-r1'
+printf '%s\n' "${REPORT}" | grep -q 'FAIL=0'
+
+echo "=== ALL V1.1.0 TESTS PASSED ==="

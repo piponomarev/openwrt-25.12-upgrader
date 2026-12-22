@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-posix-and-busybox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dash, busybox, and shellcheck
+        run: sudo apt-get update && sudo apt-get install -y dash busybox shellcheck
+
+      - name: Syntax check (dash & busybox ash)
+        run: |
+          dash -n openwrt-upgrader.sh
+          busybox sh -n openwrt-upgrader.sh
+          dash -n tests/test_upgrader.sh
+
+      - name: ShellCheck (POSIX sh, errors only)
+        run: shellcheck -s sh -S error openwrt-upgrader.sh
+
+      - name: End-to-end mock tests (dash)
+        run: dash tests/test_upgrader.sh
+
+      - name: End-to-end mock tests (busybox ash)
+        run: TEST_SHELL="busybox sh" busybox sh tests/test_upgrader.sh
