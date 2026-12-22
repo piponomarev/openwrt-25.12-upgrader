@@ -25,7 +25,7 @@
 #    11. Очистка временного кэша .apk и отключение init-хука автопродолжения
 # ==============================================================================
 
-VERSION="1.1.0"
+VERSION="1.1.1"
 
 # Базовые пути (переопределяются переменными окружения для тестирования)
 BASE_DIR="${UPGRADER_BASE_DIR:-/etc/openwrt-upgrader}"
@@ -62,6 +62,7 @@ DRY_RUN=0
 AUTO_YES=0
 AUTO_INSTALL_OWUT=1
 ALLOW_MISSING_DOWNLOAD=0
+FORCE_MISSING_KMOD=0
 ALLOW_NEWER_FALLBACK=0
 ALLOW_UNTRUSTED_FEEDS=0
 CLEANUP_STAGED_PKGS=1
@@ -458,19 +459,36 @@ verify_kernel_apk() {
         return 1
     fi
 
+    # Если идёт обновление версии OpenWrt, а имя файла явно указывает на старую версию без новой — отклоняем
+    if [ -n "${FROM_VERSION}" ] && [ -n "${EXPECTED_VERSION}" ] && [ "${FROM_VERSION}" != "${EXPECTED_VERSION}" ]; then
+        case "${_bn}" in
+            *"${EXPECTED_VERSION}"*) ;;
+            *"${FROM_VERSION}"*)
+                log_err "Пакет ${_bn} собран под старую версию OpenWrt ${FROM_VERSION}, а не под целевую ${EXPECTED_VERSION}!"
+                return 1
+                ;;
+        esac
+    fi
+
     if [ -n "${_f_kdep}" ]; then
         if [ -n "${TARGET_KERNEL_PKG_VER}" ]; then
             if [ "${_f_kdep}" = "${TARGET_KERNEL_PKG_VER}" ]; then
                 log_ok "Проверена совместимость ядра ${_bn}: kernel=${_f_kdep} (точное совпадение vermagic)."
                 return 0
             fi
-            # Допускаем совпадение префикса версии, только если vermagic в манифесте отсутствует
+            # Если в манифесте есть полный vermagic — требуем строгое совпадение
             case "${TARGET_KERNEL_PKG_VER}" in
                 *~*|*-*)
                     log_err "Несовместимый vermagic ядра в ${_bn}: пакет требует kernel=${_f_kdep}, новая прошивка имеет kernel=${TARGET_KERNEL_PKG_VER}!"
                     return 1
                     ;;
             esac
+        fi
+        # На ранней проверке (до получения манифеста): если версия OpenWrt меняется, отклоняем старый vermagic
+        if [ -n "${FROM_VERSION}" ] && [ -n "${EXPECTED_VERSION}" ] && [ "${FROM_VERSION}" != "${EXPECTED_VERSION}" ] && \
+           [ -n "${FROM_KERNEL_PKG_VER:-}" ] && [ "${_f_kdep}" = "${FROM_KERNEL_PKG_VER}" ]; then
+            log_err "Пакет ${_bn} собран под старый vermagic ядра (${_f_kdep}) текущей прошивки ${FROM_VERSION}!"
+            return 1
         fi
         if [ -n "${EXPECTED_KERNEL}" ]; then
             case "${_f_kdep}" in
@@ -485,15 +503,23 @@ verify_kernel_apk() {
             esac
         fi
     else
-        # Если adbdump не вернул kernel=, проверяем по имени файла наличие целевой версии ядра или OpenWrt
-        if [ -n "${EXPECTED_KERNEL}" ] && [ "${FROM_KERNEL}" != "${EXPECTED_KERNEL}" ]; then
+        # Если adbdump не вернул kernel=, требуем явного упоминания целевой версии OpenWrt/ядра в имени файла
+        if [ -n "${EXPECTED_VERSION}" ] && [ "${FROM_VERSION}" != "${EXPECTED_VERSION}" ]; then
             case "${_bn}" in
-                *"${EXPECTED_KERNEL}"*|*"${EXPECTED_VERSION}"*)
-                    log_ok "Проверена совместимость по имени файла ${_bn} (целевая версия ${EXPECTED_VERSION} / ядро ${EXPECTED_KERNEL})."
+                *"${EXPECTED_VERSION}"*)
+                    log_ok "Проверена совместимость по имени файла ${_bn} (целевая OpenWrt ${EXPECTED_VERSION})."
                     return 0
                     ;;
+                *"${EXPECTED_KERNEL}"*)
+                    if [ -n "${EXPECTED_KERNEL}" ] && [ "${FROM_KERNEL}" != "${EXPECTED_KERNEL}" ]; then
+                        log_ok "Проверена совместимость по имени файла ${_bn} (целевое ядро ${EXPECTED_KERNEL})."
+                        return 0
+                    fi
+                    log_err "Не удалось подтвердить сборку ${_bn} под целевую версию OpenWrt ${EXPECTED_VERSION}."
+                    return 1
+                    ;;
                 *)
-                    log_warn "Не удалось извлечь зависимость kernel= из ${_bn} через apk adbdump; имя файла не содержит ${EXPECTED_KERNEL}/${EXPECTED_VERSION}."
+                    log_err "Не удалось извлечь зависимость kernel= из ${_bn} через apk adbdump; имя файла не содержит ${EXPECTED_VERSION}/${EXPECTED_KERNEL}."
                     return 1
                     ;;
             esac
@@ -699,6 +725,7 @@ github_find_asset() {
 
     if command -v ucode >/dev/null 2>&1; then
         UFILE="${_cache}" UMODE="${_mode}" UPKG="${_pkg}" UIVER="${_inst_ver}" UIBASE="${_inst_base}" \
+        UFVER="${FROM_VERSION}" UFKERN="${FROM_KERNEL}" \
         UTVER="${EXPECTED_VERSION}" UTKERN="${EXPECTED_KERNEL}" UARCH="${DEVICE_ARCH}" \
         UTMAIN="${_t_main}" UTSUB="${_t_sub}" URE="${_expanded_re}" \
         ucode -e '
@@ -709,6 +736,8 @@ github_find_asset() {
             let pkg   = getenv("UPKG");
             let iver  = getenv("UIVER");
             let ibase = getenv("UIBASE");
+            let fver  = getenv("UFVER");
+            let fkern = getenv("UFKERN");
             let tver  = getenv("UTVER");
             let tkern = getenv("UTKERN");
             let arch  = getenv("UARCH");
@@ -742,10 +771,16 @@ github_find_asset() {
                     let score = 0;
 
                     if (mode == "kernel") {
-                        // Строгое требование: совпадение целевой версии OpenWrt ИЛИ целевого ядра
                         let ok_ver = (tver != "" && index(ctx, tver) >= 0);
                         let ok_kern = (tkern != "" && index(ctx, tkern) >= 0);
-                        if (!ok_ver && !ok_kern) continue;
+                        // Отбрасываем релизы, явно собранные под старую версию OpenWrt без упоминания целевой
+                        if (fver != "" && tver != "" && fver != tver && index(ctx, fver) >= 0 && !ok_ver) continue;
+                        // Если версия OpenWrt меняется, а номер ядра совпал — обязательно требуем целевую версию OpenWrt
+                        if (fver != "" && tver != "" && fver != tver && fkern != "" && fkern == tkern) {
+                            if (!ok_ver) continue;
+                        } else {
+                            if (!ok_ver && !ok_kern) continue;
+                        }
                         if (ok_kern) score += 20;
                         if (ok_ver)  score += 10;
 
@@ -792,6 +827,7 @@ github_find_asset() {
         # POSIX awk fallback (если ucode недоступен, например в тестовой среде)
         awk \
             -v mode="${_mode}" -v pkg="${_pkg}" -v iver="${_inst_ver}" -v ibase="${_inst_base}" \
+            -v fver="${FROM_VERSION}" -v fkern="${FROM_KERNEL}" \
             -v tver="${EXPECTED_VERSION}" -v tkern="${EXPECTED_KERNEL}" -v arch="${DEVICE_ARCH}" \
             -v tmain="${_t_main}" -v tsub="${_t_sub}" -v re_s="${_expanded_re}" '
             /"tag_name"[[:space:]]*:/ {
@@ -813,7 +849,12 @@ github_find_asset() {
                 if (mode == "kernel") {
                     ok_v = (tver != "" && index(ctx, tver) > 0)
                     ok_k = (tkern != "" && index(ctx, tkern) > 0)
-                    if (!ok_v && !ok_k) next
+                    if (fver != "" && tver != "" && fver != tver && index(ctx, fver) > 0 && !ok_v) next
+                    if (fver != "" && tver != "" && fver != tver && fkern != "" && fkern == tkern) {
+                        if (!ok_v) next
+                    } else {
+                        if (!ok_v && !ok_k) next
+                    }
                     if (ok_k) score += 20
                     if (ok_v) score += 10
                     ok_t = (tmain != "" && tsub != "" && index(ctx, tmain) > 0 && index(ctx, tsub) > 0)
@@ -889,6 +930,7 @@ fetch_from_feed_url() {
 try_shifted_custom_feeds() {
     _pkg="$1"
     _stage_dir="$2"
+    _dest_dir="${3:-${PKG_DIR}}"
     [ -d "${ETC_DIR}/apk/repositories.d" ] || return 1
 
     for _rfile in "${ETC_DIR}/apk/repositories.d"/*.list; do
@@ -917,7 +959,7 @@ try_shifted_custom_feeds() {
                 for _dl in "${_stage_dir}"/*.apk; do
                     [ -f "${_dl}" ] || continue
                     if verify_kernel_apk "${_dl}" "${_pkg}"; then
-                        mv "${_dl}" "${PKG_DIR}/"
+                        mv "${_dl}" "${_dest_dir}/"
                         RESOLVED_FILE="$(basename "${_dl}")"
                         RESOLVED_SRC="shifted-feed:${_new_url}"
                         return 0
@@ -933,8 +975,9 @@ try_shifted_custom_feeds() {
 resolve_kernel_dependent_pkg() {
     _pkg="$1"
     _inst_ver="$2"
+    _dest_dir="${3:-${PKG_DIR}}"
     _stage="${TMP_DIR}/stage-kpkg-$$"
-    mkdir -p "${_stage}"
+    mkdir -p "${_stage}" "${_dest_dir}"
     RESOLVED_FILE=""
     RESOLVED_SRC=""
 
@@ -942,7 +985,7 @@ resolve_kernel_dependent_pkg() {
     for _cand in "${CUSTOM_APK_DIR}/${_pkg}"-[0-9]*.apk "${CUSTOM_APK_DIR}/${_pkg}"_[0-9]*.apk "${CUSTOM_APK_DIR}/${_pkg}.apk"; do
         [ -f "${_cand}" ] || continue
         if verify_kernel_apk "${_cand}" "${_pkg}"; then
-            cp "${_cand}" "${PKG_DIR}/"
+            cp "${_cand}" "${_dest_dir}/"
             RESOLVED_FILE="$(basename "${_cand}")"
             RESOLVED_SRC="custom-apks"
             rm -rf "${_stage}"
@@ -966,7 +1009,7 @@ resolve_kernel_dependent_pkg() {
                         _aurl="$(printf '%s' "${_found}" | cut -f2)"
                         log_info "Найден релиз на GitHub (${_src}): ${_aname}"
                         if http_get_file "${_aurl}" "${_stage}/${_aname}" 0 && verify_kernel_apk "${_stage}/${_aname}" "${_pkg}"; then
-                            mv "${_stage}/${_aname}" "${PKG_DIR}/"
+                            mv "${_stage}/${_aname}" "${_dest_dir}/"
                             RESOLVED_FILE="${_aname}"
                             RESOLVED_SRC="github:${_src}"
                             rm -rf "${_stage}"
@@ -981,7 +1024,7 @@ resolve_kernel_dependent_pkg() {
                         for _dl in "${_stage}"/*.apk; do
                             [ -f "${_dl}" ] || continue
                             if verify_kernel_apk "${_dl}" "${_pkg}"; then
-                                mv "${_dl}" "${PKG_DIR}/"
+                                mv "${_dl}" "${_dest_dir}/"
                                 RESOLVED_FILE="$(basename "${_dl}")"
                                 RESOLVED_SRC="feed:${_furl}"
                                 rm -rf "${_stage}"
@@ -996,7 +1039,7 @@ resolve_kernel_dependent_pkg() {
                     case "${_aname}" in *.apk) ;; *) _aname="${_pkg}-${EXPECTED_VERSION}.apk" ;; esac
                     log_info "Пробуем прямой URL из sources.conf: ${_durl}"
                     if http_get_file "${_durl}" "${_stage}/${_aname}" 0 && verify_kernel_apk "${_stage}/${_aname}" "${_pkg}"; then
-                        mv "${_stage}/${_aname}" "${PKG_DIR}/"
+                        mv "${_stage}/${_aname}" "${_dest_dir}/"
                         RESOLVED_FILE="${_aname}"
                         RESOLVED_SRC="url:${_durl}"
                         rm -rf "${_stage}"
@@ -1008,7 +1051,7 @@ resolve_kernel_dependent_pkg() {
     fi
 
     # 3. Автоматическая подстановка целевой версии/ядра в сторонние фиды /etc/apk/repositories.d/*.list
-    if try_shifted_custom_feeds "${_pkg}" "${_stage}"; then
+    if try_shifted_custom_feeds "${_pkg}" "${_stage}" "${_dest_dir}"; then
         rm -rf "${_stage}"
         return 0
     fi
@@ -1023,7 +1066,7 @@ resolve_kernel_dependent_pkg() {
             _aurl="$(printf '%s' "${_found}" | cut -f2)"
             log_info "Найден подходящий ассет на GitHub (${_gh_repo}): ${_aname}"
             if http_get_file "${_aurl}" "${_stage}/${_aname}" 0 && verify_kernel_apk "${_stage}/${_aname}" "${_pkg}"; then
-                mv "${_stage}/${_aname}" "${PKG_DIR}/"
+                mv "${_stage}/${_aname}" "${_dest_dir}/"
                 RESOLVED_FILE="${_aname}"
                 RESOLVED_SRC="github-auto:${_gh_repo}"
                 rm -rf "${_stage}"
@@ -1032,17 +1075,18 @@ resolve_kernel_dependent_pkg() {
         fi
     fi
 
-    # 5. Если версия ядра и vermagic НЕ изменились — допускаем скачивание из текущих фидов + строгая проверка
-    if [ -n "${FROM_KERNEL}" ] && [ "${FROM_KERNEL}" = "${EXPECTED_KERNEL}" ]; then
+    # 5. Пересборка ТОЙ ЖЕ версии OpenWrt и ТОГО ЖЕ ядра (например с --force)
+    if [ -n "${FROM_VERSION}" ] && [ "${FROM_VERSION}" = "${EXPECTED_VERSION}" ] && \
+       [ -n "${FROM_KERNEL}" ] && [ "${FROM_KERNEL}" = "${EXPECTED_KERNEL}" ]; then
         rm -f "${_stage}"/*.apk 2>/dev/null || true
         if apk fetch --output "${_stage}" "${_pkg}" >/dev/null 2>&1 || \
            { [ "${ALLOW_UNTRUSTED_FEEDS}" -eq 1 ] && apk fetch --allow-untrusted --output "${_stage}" "${_pkg}" >/dev/null 2>&1; }; then
             for _dl in "${_stage}"/*.apk; do
                 [ -f "${_dl}" ] || continue
                 if verify_kernel_apk "${_dl}" "${_pkg}"; then
-                    mv "${_dl}" "${PKG_DIR}/"
+                    mv "${_dl}" "${_dest_dir}/"
                     RESOLVED_FILE="$(basename "${_dl}")"
-                    RESOLVED_SRC="apk-feed(same-kernel)"
+                    RESOLVED_SRC="apk-feed(same-version)"
                     rm -rf "${_stage}"
                     return 0
                 fi
@@ -1599,7 +1643,17 @@ step_check_packages_and_plan() {
     strip_ansi < "${_check_log}" > "${_clean_log}"
     cat "${_clean_log}"
 
-    # Парсим целевую версию, ревизию и ядро
+    # Парсим исходную (если запущено через `check` без `step_backup`) и целевую версии/ядра
+    if [ -z "${FROM_VERSION:-}" ]; then
+        FROM_VERSION="$(awk '/^Version-from[[:space:]]+/ { print $2; exit }' "${_clean_log}")"
+    fi
+    if [ -z "${FROM_KERNEL:-}" ]; then
+        FROM_KERNEL="$(awk '/^Version-from[[:space:]]+/ {
+            if (match($0, /\(kernel [^)]+\)/)) {
+                print substr($0, RSTART + 8, RLENGTH - 9); exit
+            }
+        }' "${_clean_log}")"
+    fi
     EXPECTED_VERSION="$(awk '/^Version-to[[:space:]]+/ { print $2; exit }' "${_clean_log}")"
     EXPECTED_REVISION="$(awk '/^Version-to[[:space:]]+/ { print $3; exit }' "${_clean_log}")"
     EXPECTED_KERNEL="$(awk '/^Version-to[[:space:]]+/ {
@@ -1684,6 +1738,70 @@ step_check_packages_and_plan() {
     log_ok "Проверка owut успешно пройдена."
 }
 
+# Ранняя проверка готовности модулей ядра ДО сборки прошивки (экономит 2-4 мин и сразу отменяет апгрейд!)
+step_precheck_kernel_packages() {
+    _defer_plan_file="${STATE_DIR}/defer_plan.list"
+    [ -s "${_defer_plan_file}" ] || return 0
+
+    DEVICE_ARCH="$(get_device_arch)"
+    DEVICE_TARGET="$(get_device_target)"
+    [ -n "${FROM_KERNEL_PKG_VER:-}" ] || FROM_KERNEL_PKG_VER="$(get_installed_pkg_version "kernel")"
+    TARGET_KERNEL_PKG_VER=""
+
+    _kmods_list="${TMP_DIR}/precheck-kmods-list-$$"
+    : > "${_kmods_list}"
+    while IFS= read -r _p; do
+        [ -n "${_p}" ] || continue
+        if is_kernel_dependent_pkg "${_p}"; then
+            printf '%s\n' "${_p}" >> "${_kmods_list}"
+        fi
+    done < "${_defer_plan_file}"
+
+    if [ ! -s "${_kmods_list}" ]; then
+        rm -f "${_kmods_list}"
+        return 0
+    fi
+
+    log_step "Этап 2.5: Предварительная проверка готовности модулей ядра под OpenWrt ${EXPECTED_VERSION:-?} / ядро ${EXPECTED_KERNEL:-?}"
+    rm -f "${TMP_DIR}"/gh-releases-*.json 2>/dev/null || true
+
+    _pre_dir="${TMP_DIR}/precheck-kmods-dl-$$"
+    mkdir -p "${_pre_dir}"
+    _not_ready=""
+    _not_ready_cnt=0
+
+    while IFS= read -r _kp; do
+        [ -n "${_kp}" ] || continue
+        _iv="$(get_installed_pkg_version "${_kp}")"
+        log_info "Проверяем наличие сборки модуля ядра '${_kp}' под OpenWrt ${EXPECTED_VERSION:-?} (ядро ${EXPECTED_KERNEL:-?})..."
+        if resolve_kernel_dependent_pkg "${_kp}" "${_iv}" "${_pre_dir}"; then
+            log_ok "Модуль ядра '${_kp}' готов к обновлению: ${RESOLVED_FILE} (${RESOLVED_SRC})"
+        else
+            log_err "Модуль ядра '${_kp}' ЕЩЁ НЕ ОБНОВЛЁН под OpenWrt ${EXPECTED_VERSION:-?} / ядро ${EXPECTED_KERNEL:-?}!"
+            _not_ready="${_not_ready}${_kp}\n"
+            _not_ready_cnt=$((_not_ready_cnt + 1))
+        fi
+    done < "${_kmods_list}"
+
+    rm -rf "${_pre_dir}" "${_kmods_list}"
+
+    if [ "${_not_ready_cnt}" -gt 0 ]; then
+        log_err "============================================================"
+        log_err "ОБНОВЛЕНИЕ ОСТАНОВЛЕНО ДО СБОРКИ ПРОШИВКИ!"
+        log_err "Не найдены сборки под целевую версию OpenWrt ${EXPECTED_VERSION:-?} (ядро ${EXPECTED_KERNEL:-?}) для ${_not_ready_cnt} модул(я/ей) ядра:"
+        printf '%b' "${_not_ready}" | while IFS= read -r _nr; do
+            [ -n "${_nr}" ] && log_err "  - ${_nr}"
+        done
+        log_err "Дождитесь выхода сборки под OpenWrt ${EXPECTED_VERSION:-?}, укажите источник в ${SOURCES_FILE} или положите совместимый .apk в ${CUSTOM_APK_DIR}/."
+        log_err "============================================================"
+        if [ "${FORCE_MISSING_KMOD}" -ne 1 ]; then
+            rm -f "${TMP_DIR}"/gh-releases-*.json 2>/dev/null || true
+            die "Апгрейд отменён: пакет(ы), собранные под ядро, не обновлены до целевой версии OpenWrt ${EXPECTED_VERSION:-?}."
+        fi
+        log_warn "Продолжаем по флагу --force-missing-kmod (на ваш риск)."
+    fi
+}
+
 step_build_firmware() {
     log_step "Этап 3: Сборка и проверка новой прошивки через owut download"
 
@@ -1736,6 +1854,7 @@ step_fetch_missing_packages() {
     # Определяем платформу, архитектуру и точный vermagic целевого ядра
     DEVICE_ARCH="$(get_device_arch)"
     DEVICE_TARGET="$(get_device_target)"
+    [ -n "${FROM_KERNEL_PKG_VER:-}" ] || FROM_KERNEL_PKG_VER="$(get_installed_pkg_version "kernel")"
     TARGET_KERNEL_PKG_VER=""
 
     if [ -f "${_manifest_json}" ]; then
@@ -1767,12 +1886,13 @@ step_fetch_missing_packages() {
 
     rm -f "${_perm_remove_file}"
 
-    # Очищаем прошлый каталог скачанных пакетов и кэш GitHub API
-    rm -f "${PKG_DIR}"/*.apk "${TMP_DIR}"/gh-releases-*.json 2>/dev/null || true
+    # Очищаем прошлый каталог скачанных пакетов (кэш GitHub API оставляем из этапа 2.5, чтобы не бить лимит дважды)
+    rm -f "${PKG_DIR}"/*.apk 2>/dev/null || true
 
     _def_cnt="$(wc -l < "${_deferred_list}" | tr -d ' ')"
     if [ "${_def_cnt}" -eq 0 ]; then
         log_ok "Все пользовательские пакеты уже включены в собранный образ. Скачивать отдельные .apk не требуется."
+        rm -f "${TMP_DIR}"/gh-releases-*.json 2>/dev/null || true
         return 0
     fi
 
@@ -1815,7 +1935,8 @@ step_fetch_missing_packages() {
     fi
 
     _fetched_cnt=0
-    _failed_cnt=0
+    _failed_kernel_cnt=0
+    _failed_exact_cnt=0
 
     while IFS= read -r _pkg; do
         [ -n "${_pkg}" ] || continue
@@ -1830,17 +1951,17 @@ step_fetch_missing_packages() {
         _inst_ver="$(get_installed_pkg_version "${_pkg}")"
 
         if is_kernel_dependent_pkg "${_pkg}"; then
-            log_info "[KERNEL-DEP] Ищем и проверяем сборку '${_pkg}' под OpenWrt ${EXPECTED_VERSION:-?} / ядро ${EXPECTED_KERNEL:-?}..."
-            if resolve_kernel_dependent_pkg "${_pkg}" "${_inst_ver}"; then
+            log_info "[KERNEL-DEP] Проверяем и скачиваем '${_pkg}' под OpenWrt ${EXPECTED_VERSION:-?} / kernel=${TARGET_KERNEL_PKG_VER:-${EXPECTED_KERNEL:-?}}..."
+            if resolve_kernel_dependent_pkg "${_pkg}" "${_inst_ver}" "${PKG_DIR}"; then
                 log_ok "[KERNEL-DEP] Подготовлен '${_pkg}': ${RESOLVED_FILE} (источник: ${RESOLVED_SRC})"
                 printf '%s\tkernel\t%s\t%s\t%s\n' "${_pkg}" "${TARGET_KERNEL_PKG_VER:-${EXPECTED_KERNEL}}" "${RESOLVED_SRC}" "${RESOLVED_FILE}" >> "${_deferred_resolved}"
                 _fetched_cnt=$((_fetched_cnt + 1))
             else
-                log_err "[KERNEL-DEP] НЕ найдена совместимая сборка '${_pkg}' под целевое ядро ${EXPECTED_KERNEL:-?} / OpenWrt ${EXPECTED_VERSION:-?}!"
+                log_err "[KERNEL-DEP] НЕ найдена совместимая сборка '${_pkg}' под целевое ядро ${TARGET_KERNEL_PKG_VER:-${EXPECTED_KERNEL:-?}} / OpenWrt ${EXPECTED_VERSION:-?}!"
                 printf '%s\n' "${_pkg}" >> "${_missing_dl}"
-                printf '%s\t[KERNEL-DEP] нет сборки под OpenWrt %s / ядро %s (добавьте источник в %s или .apk в %s)\n' \
-                    "${_pkg}" "${EXPECTED_VERSION:-?}" "${EXPECTED_KERNEL:-?}" "${SOURCES_FILE}" "${CUSTOM_APK_DIR}" >> "${_missing_reasons}"
-                _failed_cnt=$((_failed_cnt + 1))
+                printf '%s\t[KERNEL-DEP] нет совместимой сборки под OpenWrt %s / kernel=%s (добавьте источник в %s или .apk в %s)\n' \
+                    "${_pkg}" "${EXPECTED_VERSION:-?}" "${TARGET_KERNEL_PKG_VER:-${EXPECTED_KERNEL:-?}}" "${SOURCES_FILE}" "${CUSTOM_APK_DIR}" >> "${_missing_reasons}"
+                _failed_kernel_cnt=$((_failed_kernel_cnt + 1))
             fi
         else
             log_info "[EXACT-VER] Скачиваем установленную версию '${_pkg}' (${_inst_ver:-любая})..."
@@ -1853,25 +1974,33 @@ step_fetch_missing_packages() {
                 printf '%s\n' "${_pkg}" >> "${_missing_dl}"
                 printf '%s\t[EXACT-VER] не найдена точная версия %s (положите .apk в %s, укажите источник в %s или используйте --allow-newer-fallback)\n' \
                     "${_pkg}" "${_inst_ver:-?}" "${CUSTOM_APK_DIR}" "${SOURCES_FILE}" >> "${_missing_reasons}"
-                _failed_cnt=$((_failed_cnt + 1))
+                _failed_exact_cnt=$((_failed_exact_cnt + 1))
             fi
         fi
     done < "${_deferred_deps}"
 
     rm -f "${TMP_DIR}"/gh-releases-*.json 2>/dev/null || true
 
+    _failed_cnt=$((_failed_kernel_cnt + _failed_exact_cnt))
     _total_apk_kb="$(du -sk "${PKG_DIR}" 2>/dev/null | awk '{ print $1 }')"
     _flash_mnt="$(get_flash_mount)"
     _flash_free="$(get_free_kb "${_flash_mnt}")"
-    log_info "Подготовлено пакетов: ${_fetched_cnt}, не удалось скачать/проверить: ${_failed_cnt}. Занято в ${PKG_DIR}: ${_total_apk_kb:-0} KiB (свободно: ${_flash_free:-?} KiB)."
+    log_info "Подготовлено пакетов: ${_fetched_cnt}, ошибок kmod: ${_failed_kernel_cnt}, ошибок userspace: ${_failed_exact_cnt}. Занято в ${PKG_DIR}: ${_total_apk_kb:-0} KiB (свободно: ${_flash_free:-?} KiB)."
 
     if [ "${_failed_cnt}" -gt 0 ]; then
         log_warn "Проблемные пакеты:"
         while IFS= read -r _mr; do
             log_warn "  - ${_mr}"
         done < "${_missing_reasons}"
-        if [ "${ALLOW_MISSING_DOWNLOAD}" -ne 1 ]; then
-            die "Остановлено ДО прошивки (используйте --allow-missing-download, чтобы проигнорировать)."
+
+        # ЖЁСТКИЙ СТОП при несовместимом/необновлённом модуле ядра (не обходится флагом --allow-missing-download!)
+        if [ "${_failed_kernel_cnt}" -gt 0 ] && [ "${FORCE_MISSING_KMOD}" -ne 1 ]; then
+            rm -f "${IMAGE_PATH}"
+            die "Апгрейд ОСТАНОВЛЕН ДО ПРОШИВКИ: ${_failed_kernel_cnt} модул(ь/ей) ядра несовместимы или не обновлены под OpenWrt ${EXPECTED_VERSION:-?} (${TARGET_KERNEL_PKG_VER:-${EXPECTED_KERNEL:-?}}). Образ ${IMAGE_PATH} удалён."
+        fi
+
+        if [ "${_failed_exact_cnt}" -gt 0 ] && [ "${ALLOW_MISSING_DOWNLOAD}" -ne 1 ]; then
+            die "Остановлено ДО прошивки: не удалось скачать установленные версии userspace-пакетов (используйте --allow-missing-download или --allow-newer-fallback)."
         fi
     fi
 }
@@ -2672,6 +2801,9 @@ cmd_check() {
     preflight_checks
     RUN_ID="check-$(file_ts)"
     step_check_packages_and_plan
+    step_precheck_kernel_packages
+    rm -f "${TMP_DIR}"/gh-releases-*.json 2>/dev/null || true
+    log_ok "Все проверки пройдены — система и модули ядра готовы к обновлению до OpenWrt ${EXPECTED_VERSION:-?}."
     release_lock
 }
 
@@ -2684,9 +2816,11 @@ cmd_start() {
         die "Обнаружено незавершённое обновление в стадии '${STAGE}'. Выполните 'openwrt-upgrader status', 'resume' или 'reset'."
     fi
 
+    RUN_ID="$(file_ts)"
     preflight_checks
-    step_backup
     step_check_packages_and_plan
+    step_precheck_kernel_packages
+    step_backup
     step_build_firmware
     step_fetch_missing_packages
     step_flash_firmware
@@ -2780,8 +2914,8 @@ openwrt-upgrader.sh v${VERSION} — Автоматическое обновле�
 
 Команды:
   install     Установить скрипт в ${BASE_DIR}, создать ${BIN_LINK}, sources.conf и init-сервис
-  check       Проверить доступность обновления и пакеты, отсутствующие в ASU (без изменений)
-  start       Запустить полный цикл обновления (бэкап -> проверка -> сборка ->
+  check       Проверить обновление, пакеты вне ASU и готовность модулей ядра под целевую версию
+  start       Запустить полный цикл обновления (проверка kmod -> бэкап -> сборка ->
               скачивание .apk -> прошивка -> установка .apk -> перезагрузка -> аудит)
   resume      Продолжить незавершённую стадию (вызывается автоматически после перезагрузки)
   audit       Запустить аудит работоспособности и переноса настроек вручную
@@ -2802,7 +2936,9 @@ openwrt-upgrader.sh v${VERSION} — Автоматическое обновле�
       --rootfs-size <MB>       Размер rootfs в МБ (для x86/ARM SBC)
       --allow-newer-fallback   Разрешить скачать актуальную версию из фида для не-ядерных пакетов,
                                если точная установленная версия больше недоступна
-      --allow-missing-download Не прерывать обновление, если какой-то .apk не удалось скачать заранее
+      --allow-missing-download Не прерывать обновление при ошибке скачивания userspace-пакета
+                               (модули ядра kmod-* при этом ВСЁ РАВНО блокируют апгрейд!)
+      --force-missing-kmod     ОПАСНО: принудительно продолжить апгрейд даже без готового kmod-*
       --allow-untrusted-feeds  Разрешить apk fetch --allow-untrusted для неподписанных сторонних фидов
       --keep-packages          Не удалять скачанные .apk из ${PKG_DIR} после успешного аудита
       --always-second-reboot   Делать 2-ю перезагрузку даже если дополнительных пакетов было 0
@@ -2873,6 +3009,10 @@ while [ $# -gt 0 ]; do
             ;;
         --allow-missing-download)
             ALLOW_MISSING_DOWNLOAD=1
+            shift
+            ;;
+        --force-missing-kmod)
+            FORCE_MISSING_KMOD=1
             shift
             ;;
         --allow-untrusted-feeds)

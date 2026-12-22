@@ -181,6 +181,22 @@ cat > "${MOCK_GH_DIR}/releases_vendor_bad-kmod.json" <<'JSON'
 ]
 JSON
 
+# 5. vendor/old-kmod (НЕ обновлён до 25.12.7 — на GitHub есть только старый релиз 25.12.6)
+cat > "${MOCK_GH_DIR}/releases_vendor_old-kmod.json" <<'JSON'
+[
+  {
+    "tag_name": "v25.12.6",
+    "name": "OpenWrt 25.12.6",
+    "assets": [
+      {
+        "name": "kmod-not-updated_25.12.6_6.12.112_mediatek_filogic_aarch64_cortex-a53.apk",
+        "browser_download_url": "https://mock.gh/dl/kmod-not-updated_25.12.6_6.12.112_mediatek_filogic_aarch64_cortex-a53.apk"
+      }
+    ]
+  }
+]
+JSON
+
 # Генерируем фейковые .apk файлы с встроенными метаданными (которые читает наш мок `apk adbdump`)
 cat > "${MOCK_GH_DIR}/kmod-amneziawg_25.12.7_6.12.115_mediatek_filogic_aarch64_cortex-a53.apk" <<'EOF'
 name: kmod-amneziawg
@@ -243,6 +259,10 @@ case "\$URL" in
         ;;
     *"/repos/vendor/bad-kmod/releases"*)
         cp "${MOCK_GH_DIR}/releases_vendor_bad-kmod.json" "\$OUT"
+        exit 0
+        ;;
+    *"/repos/vendor/old-kmod/releases"*)
+        cp "${MOCK_GH_DIR}/releases_vendor_old-kmod.json" "\$OUT"
         exit 0
         ;;
     https://mock.gh/dl/*)
@@ -404,6 +424,9 @@ case "\$1" in
                 kmod-bad-vermagic)
                     printf 'kmod-bad-vermagic webpage:\nhttps://github.com/vendor/bad-kmod\n'
                     ;;
+                kmod-not-updated)
+                    printf 'kmod-not-updated webpage:\nhttps://github.com/vendor/old-kmod\n'
+                    ;;
                 *)
                     printf '%s webpage:\nhttps://example.org/\n' "\$3"
                     ;;
@@ -554,6 +577,9 @@ case "\$SUB" in
             if [ -f "${MOCK_STATE}/enable_bad_kmod" ]; then
                 printf '%s[31mkmod-bad-vermagic%s[0m 6.12.112.0.1-r1 missing to-version\n' "\$ESC" "\$ESC"
             fi
+            if [ -f "${MOCK_STATE}/enable_old_kmod" ]; then
+                printf '%s[31mkmod-not-updated%s[0m 6.12.112.0.9-r1 missing to-version\n' "\$ESC" "\$ESC"
+            fi
             printf 'packages missing in target version, DO NOT UPGRADE!\n'
             exit 1
         fi
@@ -656,15 +682,28 @@ version: 2.2-r1
 arch: aarch64_cortex-a53
 EOF
 
-echo "=== [TEST 2] Negative test: incompatible kmod vermagic MUST abort BEFORE flashing ==="
+echo "=== [TEST 2A] Negative test: unreleased kmod (only 25.12.6 on GitHub) MUST stop BEFORE firmware build even with --allow-missing-download ==="
+touch "${MOCK_STATE}/enable_old_kmod"
+rm -f "${FAKE_TMP}/firmware.bin" "${MOCK_STATE}/flashed"
+if ${TEST_SHELL:-/bin/dash} "${FAKE_BASE}/openwrt-upgrader.sh" start --yes --allow-missing-download -V 25.12.7; then
+    echo "FAIL: should have aborted BEFORE build when kmod is not updated to 25.12.7!"
+    exit 1
+fi
+[ ! -f "${FAKE_TMP}/firmware.bin" ]
+[ ! -f "${MOCK_STATE}/flashed" ]
+rm -f "${MOCK_STATE}/enable_old_kmod"
+echo "PASS: unreleased kmod stopped BEFORE building firmware or touching router"
+
+echo "=== [TEST 2B] Negative test: incompatible kmod vermagic MUST abort BEFORE flashing even with --allow-missing-download ==="
 touch "${MOCK_STATE}/enable_bad_kmod"
-if ${TEST_SHELL:-/bin/dash} "${FAKE_BASE}/openwrt-upgrader.sh" start --yes -V 25.12.7; then
+if ${TEST_SHELL:-/bin/dash} "${FAKE_BASE}/openwrt-upgrader.sh" start --yes --allow-missing-download -V 25.12.7; then
     echo "FAIL: should have aborted on bad vermagic!"
     exit 1
 fi
+[ ! -f "${FAKE_TMP}/firmware.bin" ]
 [ ! -f "${MOCK_STATE}/flashed" ]
 rm -f "${MOCK_STATE}/enable_bad_kmod"
-echo "PASS: bad vermagic kmod rejected BEFORE flashing"
+echo "PASS: bad vermagic kmod rejected BEFORE flashing & removed firmware image"
 
 echo "=== [TEST 3] start --dry-run (kmod from GitHub + auto GitHub + exact userspace versions) ==="
 ${TEST_SHELL:-/bin/dash} "${FAKE_BASE}/openwrt-upgrader.sh" start --dry-run -V 25.12.7
