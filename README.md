@@ -35,28 +35,27 @@
 
 ---
 
-## Установка на роутер
+## Установка на роутер одной командой (`wget`)
 
-### Быстрая установка напрямую с GitHub (на роутере по SSH)
-
-На OpenWrt 25.12 `uclient-fetch` уже встроен в базовую систему:
+На OpenWrt 25.12 утилита `wget` (обёртка над `uclient-fetch`) уже встроена. Установщик `install.sh` сам скачает скрипт, проверит его синтаксис, установит в `/etc/openwrt-upgrader`, создаст симлинк `/usr/sbin/openwrt-upgrader`, конфиги и удалит временные файлы:
 
 ```sh
-uclient-fetch -O /tmp/openwrt-upgrader.sh \
-  https://raw.githubusercontent.com/piponomarev/openwrt-25.12-upgrader/main/openwrt-upgrader.sh && \
-chmod +x /tmp/openwrt-upgrader.sh && \
-/tmp/openwrt-upgrader.sh install && \
-rm -f /tmp/openwrt-upgrader.sh
+# 1. Только установить (по умолчанию):
+wget -qO- https://raw.githubusercontent.com/piponomarev/openwrt-25.12-upgrader/main/install.sh | sh
+
+# 2. Установить и сразу сделать сухой прогон (бэкап + сборка + скачивание .apk БЕЗ прошивки):
+wget -qO- https://raw.githubusercontent.com/piponomarev/openwrt-25.12-upgrader/main/install.sh | sh -s -- --dry-run
+
+# 3. Установить и сразу запустить полное обновление (с подтверждением перед прошивкой):
+wget -qO- https://raw.githubusercontent.com/piponomarev/openwrt-25.12-upgrader/main/install.sh | sh -s -- --run
+
+# 4. Установить и полностью автоматически обновить без вопросов:
+wget -qO- https://raw.githubusercontent.com/piponomarev/openwrt-25.12-upgrader/main/install.sh | sh -s -- --run --yes
 ```
 
-### Либо вручную через `scp` с компьютера
+> Все дополнительные флаги (`-V 25.12.7`, `--force`, `--allow-newer-fallback`, `--keep-packages` и др.) можно передавать сразу после `--run` или `--dry-run`.
 
-```sh
-scp openwrt-upgrader.sh root@192.168.1.1:/tmp/openwrt-upgrader.sh
-ssh root@192.168.1.1 'chmod +x /tmp/openwrt-upgrader.sh && /tmp/openwrt-upgrader.sh install && rm -f /tmp/openwrt-upgrader.sh'
-```
-
-При установке создаются:
+При установке автоматически создаются:
 - `/etc/openwrt-upgrader/openwrt-upgrader.sh` и симлинк `/usr/sbin/openwrt-upgrader` (команда доступна глобально).
 - `/etc/openwrt-upgrader/config.env` — основные настройки (включая опциональный `GITHUB_TOKEN` для обхода лимита 60 req/h GitHub API).
 - `/etc/openwrt-upgrader/sources.conf` — реестр источников сторонних пакетов (GitHub / feed / URL).

@@ -19,10 +19,12 @@ jobs:
         run: |
           dash -n openwrt-upgrader.sh
           busybox sh -n openwrt-upgrader.sh
+          dash -n install.sh
+          busybox sh -n install.sh
           dash -n tests/test_upgrader.sh
 
       - name: ShellCheck (POSIX sh, errors only)
-        run: shellcheck -s sh -S error openwrt-upgrader.sh
+        run: shellcheck -s sh -S error openwrt-upgrader.sh install.sh
 
       - name: End-to-end mock tests (dash)
         run: dash tests/test_upgrader.sh
