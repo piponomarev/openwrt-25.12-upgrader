@@ -25,7 +25,7 @@
 #    11. Очистка временного кэша .apk и отключение init-хука автопродолжения
 # ==============================================================================
 
-VERSION="1.1.1"
+VERSION="1.1.2"
 
 # Базовые пути (переопределяются переменными окружения для тестирования)
 BASE_DIR="${UPGRADER_BASE_DIR:-/etc/openwrt-upgrader}"
@@ -38,6 +38,7 @@ CONFIG_FILE="${BASE_DIR}/config.env"
 SOURCES_FILE="${BASE_DIR}/sources.conf"
 STATE_DIR="${BASE_DIR}/state"
 STATE_FILE="${STATE_DIR}/status.env"
+PKG_SHA256_MANIFEST="${STATE_DIR}/packages.sha256"
 BACKUP_DIR="${BASE_DIR}/backups"
 SNAP_DIR="${BASE_DIR}/snapshots"
 PKG_DIR="${BASE_DIR}/packages"
@@ -57,6 +58,7 @@ SYSUPGRADE_MARKER_END="# END openwrt-upgrader (auto-managed)"
 
 # Настройки по умолчанию (можно переопределить в config.env или флагами CLI)
 TARGET_VERSION=""
+OWUT_REPOSITORIES_MODE="disable"
 FORCE_BUILD=0
 DRY_RUN=0
 AUTO_YES=0
@@ -65,6 +67,8 @@ ALLOW_MISSING_DOWNLOAD=0
 FORCE_MISSING_KMOD=0
 ALLOW_NEWER_FALLBACK=0
 ALLOW_UNTRUSTED_FEEDS=0
+ALLOW_UNVERIFIED_SHA256=0
+ALLOW_BRANCH_CHANGE=0
 CLEANUP_STAGED_PKGS=1
 ALWAYS_SECOND_REBOOT=0
 MAX_BACKUPS=1
@@ -174,6 +178,48 @@ shell_quote() {
     printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
+# Чтение только STAGE из status.env без перезаписи параметров нового запуска (CLI / config.env)
+read_saved_stage() {
+    if [ ! -f "${STATE_FILE}" ]; then
+        printf 'IDLE\n'
+        return 0
+    fi
+    awk -F= '
+        /^STAGE=/ {
+            v = $2
+            gsub(/^'\''|'\''$/, "", v)
+            gsub(/^"|"$/, "", v)
+            print v
+            found = 1
+            exit
+        }
+        END { if (!found) print "IDLE" }
+    ' "${STATE_FILE}"
+}
+
+# Сброс runtime-переменных состояния нового запуска (не трогает CLI-параметры и config.env)
+reset_run_state() {
+    STAGE="IDLE"
+    STAGE_ATTEMPTS=0
+    RUN_ID=""
+    FROM_VERSION=""
+    FROM_REVISION=""
+    FROM_KERNEL=""
+    FROM_KERNEL_PKG_VER=""
+    SAVED_TARGET_VERSION=""
+    EXPECTED_VERSION=""
+    EXPECTED_REVISION=""
+    EXPECTED_KERNEL=""
+    EXPECTED_BOARD_NAME=""
+    TARGET_KERNEL_PKG_VER=""
+    BACKUP_FILE=""
+    BACKUP_SHA256=""
+    INSTALLED_EXTRA_COUNT=0
+    FAILED_EXTRA_COUNT=0
+    LAST_REPORT_FILE=""
+    UPDATED_AT=""
+}
+
 save_state() {
     mkdir -p "${STATE_DIR}"
     _tmp="${STATE_FILE}.tmp"
@@ -184,10 +230,13 @@ save_state() {
         printf 'FROM_VERSION=%s\n' "$(shell_quote "${FROM_VERSION:-}")"
         printf 'FROM_REVISION=%s\n' "$(shell_quote "${FROM_REVISION:-}")"
         printf 'FROM_KERNEL=%s\n' "$(shell_quote "${FROM_KERNEL:-}")"
-        printf 'TARGET_VERSION=%s\n' "$(shell_quote "${TARGET_VERSION:-}")"
+        printf 'FROM_KERNEL_PKG_VER=%s\n' "$(shell_quote "${FROM_KERNEL_PKG_VER:-}")"
+        printf 'SAVED_TARGET_VERSION=%s\n' "$(shell_quote "${TARGET_VERSION:-${SAVED_TARGET_VERSION:-}}")"
         printf 'EXPECTED_VERSION=%s\n' "$(shell_quote "${EXPECTED_VERSION:-}")"
         printf 'EXPECTED_REVISION=%s\n' "$(shell_quote "${EXPECTED_REVISION:-}")"
         printf 'EXPECTED_KERNEL=%s\n' "$(shell_quote "${EXPECTED_KERNEL:-}")"
+        printf 'EXPECTED_BOARD_NAME=%s\n' "$(shell_quote "${EXPECTED_BOARD_NAME:-}")"
+        printf 'TARGET_KERNEL_PKG_VER=%s\n' "$(shell_quote "${TARGET_KERNEL_PKG_VER:-}")"
         printf 'BACKUP_FILE=%s\n' "$(shell_quote "${BACKUP_FILE:-}")"
         printf 'BACKUP_SHA256=%s\n' "$(shell_quote "${BACKUP_SHA256:-}")"
         printf 'CLEANUP_STAGED_PKGS=%s\n' "$(shell_quote "${CLEANUP_STAGED_PKGS:-1}")"
@@ -206,24 +255,15 @@ save_state() {
 }
 
 load_state() {
-    STAGE="IDLE"
-    STAGE_ATTEMPTS=0
-    RUN_ID=""
-    FROM_VERSION=""
-    FROM_REVISION=""
-    FROM_KERNEL=""
-    EXPECTED_VERSION=""
-    EXPECTED_REVISION=""
-    EXPECTED_KERNEL=""
-    BACKUP_FILE=""
-    BACKUP_SHA256=""
-    INSTALLED_EXTRA_COUNT=0
-    FAILED_EXTRA_COUNT=0
-    LAST_REPORT_FILE=""
-    UPDATED_AT=""
+    _cli_target_ver="${TARGET_VERSION}"
+    reset_run_state
     if [ -f "${STATE_FILE}" ]; then
         # shellcheck disable=SC1090
         . "${STATE_FILE}"
+    fi
+    # Совместимость со старым status.env (v1.1.1): не позволяем ему затирать CLI TARGET_VERSION
+    if [ -n "${_cli_target_ver}" ]; then
+        TARGET_VERSION="${_cli_target_ver}"
     fi
 }
 
@@ -401,7 +441,7 @@ is_kernel_dependent_pkg() {
     return 1
 }
 
-# Чтение метаданных локального .apk (version | arch | kernel_dep) через apk adbdump
+# Чтение метаданных локального .apk (name | version | arch | kernel_dep) через apk adbdump
 apk_file_meta() {
     _apk="$1"
     _field="$2"
@@ -414,6 +454,13 @@ apk_file_meta() {
 
     if [ -n "${_dump}" ]; then
         case "${_field}" in
+            name)
+                printf '%s\n' "${_dump}" | awk '
+                    /^[[:space:]]*name:[[:space:]]*/ {
+                        v = $2; gsub(/["'\'']/, "", v); print v; exit
+                    }
+                '
+                ;;
             version)
                 printf '%s\n' "${_dump}" | awk '
                     /^[[:space:]]*version:[[:space:]]*/ {
@@ -442,20 +489,40 @@ apk_file_meta() {
     fi
 }
 
-# Проверка совместимости скачанного .apk модуля ядра с ЦЕЛЕВЫМ ядром новой прошивки
+# Строгая проверка совместимости скачанного .apk модуля ядра с ЦЕЛЕВЫМ ядром новой прошивки.
+# Никакого fallback на имя файла: при отсутствии/нечитаемости метаданных apk adbdump — отказ!
 verify_kernel_apk() {
     _apk="$1"
     _pkg="$2"
     [ -s "${_apk}" ] || return 1
 
     _bn="$(basename "${_apk}")"
+    _f_name="$(apk_file_meta "${_apk}" "name")"
     _f_arch="$(apk_file_meta "${_apk}" "arch")"
     _f_kdep="$(apk_file_meta "${_apk}" "kernel_dep")"
 
-    if [ -n "${_f_arch}" ] && [ -n "${DEVICE_ARCH}" ] && \
+    if [ -z "${_f_name}" ]; then
+        log_err "Не удалось прочитать метаданные (name) из ${_bn} через apk adbdump. Использование пакета без метаданных запрещено!"
+        return 1
+    fi
+    if [ "${_f_name}" != "${_pkg}" ]; then
+        log_err "Несовпадение внутреннего имени пакета в ${_bn}: внутри '${_f_name}', ожидалось '${_pkg}'!"
+        return 1
+    fi
+
+    if [ -z "${_f_arch}" ]; then
+        log_err "Не удалось прочитать архитектуру (arch) из ${_bn} через apk adbdump."
+        return 1
+    fi
+    if [ -n "${DEVICE_ARCH}" ] && \
        [ "${_f_arch}" != "noarch" ] && [ "${_f_arch}" != "all" ] && \
        [ "${_f_arch}" != "${DEVICE_ARCH}" ]; then
         log_err "Несовместимая архитектура ${_bn}: в пакете '${_f_arch}', на роутере '${DEVICE_ARCH}'."
+        return 1
+    fi
+
+    if [ -z "${_f_kdep}" ]; then
+        log_err "В метаданных ${_bn} отсутствует обязательная зависимость kernel= (apk adbdump). Проверка по имени файла запрещена!"
         return 1
     fi
 
@@ -470,65 +537,42 @@ verify_kernel_apk() {
         esac
     fi
 
-    if [ -n "${_f_kdep}" ]; then
-        if [ -n "${TARGET_KERNEL_PKG_VER}" ]; then
-            if [ "${_f_kdep}" = "${TARGET_KERNEL_PKG_VER}" ]; then
-                log_ok "Проверена совместимость ядра ${_bn}: kernel=${_f_kdep} (точное совпадение vermagic)."
-                return 0
-            fi
-            # Если в манифесте есть полный vermagic — требуем строгое совпадение
-            case "${TARGET_KERNEL_PKG_VER}" in
-                *~*|*-*)
-                    log_err "Несовместимый vermagic ядра в ${_bn}: пакет требует kernel=${_f_kdep}, новая прошивка имеет kernel=${TARGET_KERNEL_PKG_VER}!"
-                    return 1
-                    ;;
-            esac
+    # 1. Когда известен точный vermagic/ABI из firmware-manifest.json — требуем СТРОГОЕ совпадение
+    if [ -n "${TARGET_KERNEL_PKG_VER}" ]; then
+        if [ "${_f_kdep}" = "${TARGET_KERNEL_PKG_VER}" ]; then
+            log_ok "Проверена совместимость ядра ${_bn}: name=${_f_name}, arch=${_f_arch}, kernel=${_f_kdep} (точное совпадение ABI с манифестом)."
+            return 0
         fi
-        # На ранней проверке (до получения манифеста): если версия OpenWrt меняется, отклоняем старый vermagic
-        if [ -n "${FROM_VERSION}" ] && [ -n "${EXPECTED_VERSION}" ] && [ "${FROM_VERSION}" != "${EXPECTED_VERSION}" ] && \
-           [ -n "${FROM_KERNEL_PKG_VER:-}" ] && [ "${_f_kdep}" = "${FROM_KERNEL_PKG_VER}" ]; then
-            log_err "Пакет ${_bn} собран под старый vermagic ядра (${_f_kdep}) текущей прошивки ${FROM_VERSION}!"
-            return 1
-        fi
-        if [ -n "${EXPECTED_KERNEL}" ]; then
-            case "${_f_kdep}" in
-                "${EXPECTED_KERNEL}"*)
-                    log_ok "Проверена совместимость ядра ${_bn}: kernel=${_f_kdep} (совпадает с ${EXPECTED_KERNEL})."
-                    return 0
-                    ;;
-                *)
-                    log_err "Несовместимая версия ядра в ${_bn}: пакет требует kernel=${_f_kdep}, целевое ядро ${EXPECTED_KERNEL}!"
-                    return 1
-                    ;;
-            esac
-        fi
-    else
-        # Если adbdump не вернул kernel=, требуем явного упоминания целевой версии OpenWrt/ядра в имени файла
-        if [ -n "${EXPECTED_VERSION}" ] && [ "${FROM_VERSION}" != "${EXPECTED_VERSION}" ]; then
-            case "${_bn}" in
-                *"${EXPECTED_VERSION}"*)
-                    log_ok "Проверена совместимость по имени файла ${_bn} (целевая OpenWrt ${EXPECTED_VERSION})."
-                    return 0
-                    ;;
-                *"${EXPECTED_KERNEL}"*)
-                    if [ -n "${EXPECTED_KERNEL}" ] && [ "${FROM_KERNEL}" != "${EXPECTED_KERNEL}" ]; then
-                        log_ok "Проверена совместимость по имени файла ${_bn} (целевое ядро ${EXPECTED_KERNEL})."
-                        return 0
-                    fi
-                    log_err "Не удалось подтвердить сборку ${_bn} под целевую версию OpenWrt ${EXPECTED_VERSION}."
-                    return 1
-                    ;;
-                *)
-                    log_err "Не удалось извлечь зависимость kernel= из ${_bn} через apk adbdump; имя файла не содержит ${EXPECTED_VERSION}/${EXPECTED_KERNEL}."
-                    return 1
-                    ;;
-            esac
-        fi
+        log_err "Несовместимый ABI/vermagic ядра в ${_bn}: пакет требует kernel=${_f_kdep}, манифест прошивки имеет kernel=${TARGET_KERNEL_PKG_VER}!"
+        return 1
     fi
-    return 0
+
+    # 2. Ранняя проверка (до получения манифеста): при смене версии OpenWrt отклоняем старый vermagic
+    if [ -n "${FROM_VERSION}" ] && [ -n "${EXPECTED_VERSION}" ] && [ "${FROM_VERSION}" != "${EXPECTED_VERSION}" ] && \
+       [ -n "${FROM_KERNEL_PKG_VER:-}" ] && [ "${_f_kdep}" = "${FROM_KERNEL_PKG_VER}" ]; then
+        log_err "Пакет ${_bn} собран под старый ABI/vermagic ядра (${_f_kdep}) текущей прошивки ${FROM_VERSION}!"
+        return 1
+    fi
+
+    if [ -z "${EXPECTED_KERNEL}" ]; then
+        log_err "Неизвестна целевая версия ядра (EXPECTED_KERNEL пусто) — невозможно подтвердить совместимость ${_bn}."
+        return 1
+    fi
+
+    case "${_f_kdep}" in
+        "${EXPECTED_KERNEL}"*)
+            log_ok "Предварительно подтверждена совместимость ${_bn}: name=${_f_name}, arch=${_f_arch}, kernel=${_f_kdep} (ядро ${EXPECTED_KERNEL})."
+            return 0
+            ;;
+        *)
+            log_err "Несовместимая версия ядра в ${_bn}: пакет требует kernel=${_f_kdep}, целевое ядро ${EXPECTED_KERNEL}!"
+            return 1
+            ;;
+    esac
 }
 
-# Проверка, что скачанный kernel-independent .apk соответствует ТОЧНОЙ установленной версии
+# Строгая проверка, что скачанный kernel-independent .apk соответствует внутреннему имени,
+# архитектуре и ТОЧНОЙ установленной версии (без fallback на имя файла).
 verify_exact_version_apk() {
     _apk="$1"
     _pkg="$2"
@@ -536,38 +580,295 @@ verify_exact_version_apk() {
     [ -s "${_apk}" ] || return 1
 
     _bn="$(basename "${_apk}")"
+    _f_name="$(apk_file_meta "${_apk}" "name")"
     _f_arch="$(apk_file_meta "${_apk}" "arch")"
     _f_ver="$(apk_file_meta "${_apk}" "version")"
 
-    if [ -n "${_f_arch}" ] && [ -n "${DEVICE_ARCH}" ] && \
+    if [ -z "${_f_name}" ]; then
+        log_err "Не удалось прочитать метаданные (name) из ${_bn} через apk adbdump."
+        return 1
+    fi
+    if [ "${_f_name}" != "${_pkg}" ]; then
+        log_err "Несовпадение внутреннего имени пакета в ${_bn}: внутри '${_f_name}', ожидалось '${_pkg}'!"
+        return 1
+    fi
+
+    if [ -z "${_f_arch}" ]; then
+        log_err "Не удалось прочитать архитектуру (arch) из ${_bn} через apk adbdump."
+        return 1
+    fi
+    if [ -n "${DEVICE_ARCH}" ] && \
        [ "${_f_arch}" != "noarch" ] && [ "${_f_arch}" != "all" ] && \
        [ "${_f_arch}" != "${DEVICE_ARCH}" ]; then
         log_err "Несовместимая архитектура ${_bn}: в пакете '${_f_arch}', на роутере '${DEVICE_ARCH}'."
         return 1
     fi
 
+    if [ -z "${_f_ver}" ]; then
+        log_err "Не удалось прочитать версию (version) из ${_bn} через apk adbdump."
+        return 1
+    fi
+
     if [ -n "${_want_ver}" ]; then
-        _want_base="$(printf '%s' "${_want_ver}" | sed 's/-r[0-9][0-9]*$//')"
-        if [ -n "${_f_ver}" ]; then
-            if [ "${_f_ver}" = "${_want_ver}" ]; then
-                log_ok "Подтверждена точная версия ${_bn}: ${_f_ver}."
-                return 0
-            fi
-            log_warn "Версия в ${_bn} (${_f_ver}) отличается от установленной (${_want_ver})."
+        if [ "${_f_ver}" = "${_want_ver}" ]; then
+            log_ok "Подтверждена точная версия ${_bn}: name=${_f_name}, arch=${_f_arch}, version=${_f_ver}."
+            return 0
+        fi
+        log_warn "Версия в ${_bn} (${_f_ver}) отличается от установленной (${_want_ver})."
+        return 1
+    fi
+
+    log_ok "Подтверждены метаданные ${_bn}: name=${_f_name}, arch=${_f_arch}, version=${_f_ver}."
+    return 0
+}
+
+# ==============================================================================
+# Контрольные суммы SHA-256 для сторонних APK и локальный манифест
+# ==============================================================================
+
+calc_sha256() {
+    [ -f "$1" ] || return 1
+    sha256sum "$1" 2>/dev/null | awk '{ print tolower($1) }'
+}
+
+is_valid_sha256_hex() {
+    printf '%s\n' "$1" | awk '
+        { s = tolower($0) }
+        s ~ /^[0-9a-f]{64}$/ { ok=1 }
+        END { exit(ok ? 0 : 1) }
+    '
+}
+
+# Извлечение ожидаемого SHA-256 для имени файла из SHA256SUMS или одиночного .sha256
+extract_sha256_from_sums_file() {
+    _sfile="$1"
+    _fname="$2"
+    [ -s "${_sfile}" ] || return 0
+    awk -v target="${_fname}" '
+        {
+            h = tolower($1)
+            if (h !~ /^[0-9a-f]{64}$/) next
+            if (NF == 1) {
+                single = h
+                single_cnt++
+                next
+            }
+            f = $2
+            sub(/^\*/, "", f)
+            sub(/^.*\//, "", f)
+            if (f == target) {
+                print h
+                found = 1
+                exit
+            }
+        }
+        END {
+            if (!found && single_cnt == 1) print single
+        }
+    ' "${_sfile}"
+}
+
+# Проверка SHA-256 скачанного/локального .apk по:
+#   1) GitHub Release Asset digest ("sha256:<hex>") или явному hex
+#   2) опубликованному SHA256SUMS / *.sha256 (URL или локальный файл)
+# При несовпадении — ВСЕГДА отказ. При отсутствии источника SHA-256 — отказ по умолчанию
+# (допускается только с явным флагом --allow-unverified-sha256).
+verify_apk_sha256() {
+    _apk="$1"
+    _expected_digest="$2"
+    _sums_source="$3"
+    _src_label="$4"
+
+    VERIFIED_APK_SHA256=""
+    [ -s "${_apk}" ] || return 1
+
+    _bn="$(basename "${_apk}")"
+    _actual="$(calc_sha256 "${_apk}")"
+    if ! is_valid_sha256_hex "${_actual}"; then
+        log_err "Не удалось вычислить SHA-256 для ${_bn}."
+        return 1
+    fi
+
+    # 1. Проверка по digest (например, GitHub Release Asset digest: "sha256:...")
+    if [ -n "${_expected_digest}" ]; then
+        _exp="$(printf '%s' "${_expected_digest}" | sed 's/^[Ss][Hh][Aa]256://' | tr 'A-Z' 'a-z')"
+        if ! is_valid_sha256_hex "${_exp}"; then
+            log_err "Некорректный формат digest SHA-256 для ${_bn} (${_src_label}): '${_expected_digest}'."
             return 1
-        else
-            case "${_bn}" in
-                *"${_want_ver}"*|*"${_want_base}"*)
-                    log_ok "Подтверждена версия по имени файла ${_bn} (установлена ${_want_ver})."
+        fi
+        if [ "${_actual}" = "${_exp}" ]; then
+            VERIFIED_APK_SHA256="${_actual}"
+            log_ok "SHA-256 подтверждён (${_src_label}, digest): ${_bn} (${_actual})"
+            return 0
+        fi
+        log_err "ОШИБКА SHA-256 (${_src_label}, digest) для ${_bn}: ожидалось ${_exp}, получено ${_actual}!"
+        return 1
+    fi
+
+    # 2. Проверка по SHA256SUMS / *.sha256 (URL или локальный файл)
+    if [ -n "${_sums_source}" ]; then
+        _sums_local=""
+        _sums_tmp=""
+        case "${_sums_source}" in
+            http://*|https://*)
+                _sums_tmp="${TMP_DIR}/sha256sums-$$.txt"
+                if http_get_file "${_sums_source}" "${_sums_tmp}" 0 && [ -s "${_sums_tmp}" ]; then
+                    _sums_local="${_sums_tmp}"
+                else
+                    log_warn "Не удалось скачать файл контрольных сумм: ${_sums_source}"
+                fi
+                ;;
+            *)
+                if [ -s "${_sums_source}" ]; then
+                    _sums_local="${_sums_source}"
+                fi
+                ;;
+        esac
+
+        if [ -n "${_sums_local}" ]; then
+            _exp="$(extract_sha256_from_sums_file "${_sums_local}" "${_bn}")"
+            [ -n "${_sums_tmp}" ] && rm -f "${_sums_tmp}"
+            if [ -n "${_exp}" ]; then
+                if [ "${_actual}" = "${_exp}" ]; then
+                    VERIFIED_APK_SHA256="${_actual}"
+                    log_ok "SHA-256 подтверждён (${_src_label}, SHA256SUMS): ${_bn} (${_actual})"
                     return 0
-                    ;;
-                *)
-                    log_warn "Имя файла ${_bn} не совпадает с установленной версией ${_want_ver}."
-                    return 1
-                    ;;
-            esac
+                fi
+                log_err "ОШИБКА SHA-256 (${_src_label}, SHA256SUMS) для ${_bn}: ожидалось ${_exp}, получено ${_actual}!"
+                return 1
+            fi
+            log_warn "Файл контрольных сумм (${_sums_source}) не содержит записи для ${_bn}."
+        else
+            [ -n "${_sums_tmp}" ] && rm -f "${_sums_tmp}"
         fi
     fi
+
+    # 3. Источник SHA-256 отсутствует: по умолчанию ЗАПРЕЩАЕМ неподтверждённый пакет
+    if [ "${ALLOW_UNVERIFIED_SHA256}" -eq 1 ]; then
+        VERIFIED_APK_SHA256="${_actual}"
+        log_warn "Нет источника SHA-256 для ${_bn} (${_src_label}) — разрешено флагом --allow-unverified-sha256 (sha256=${_actual})."
+        return 0
+    fi
+
+    log_err "ОТКЛОНЕНО: отсутствует подтверждённый SHA-256 для ${_bn} (${_src_label})! Добавьте ${_bn}.sha256 / SHA256SUMS (или используйте --allow-unverified-sha256 на свой риск)."
+    return 1
+}
+
+# Поиск локального файла контрольных сумм рядом с .apk в custom-apks/
+find_local_sha256_file() {
+    _apk="$1"
+    _dir="$(dirname "${_apk}")"
+    if [ -s "${_apk}.sha256" ]; then
+        printf '%s\n' "${_apk}.sha256"
+    elif [ -s "${_apk}.sha256sum" ]; then
+        printf '%s\n' "${_apk}.sha256sum"
+    elif [ -s "${_dir}/SHA256SUMS" ]; then
+        printf '%s\n' "${_dir}/SHA256SUMS"
+    elif [ -s "${_dir}/sha256sums" ]; then
+        printf '%s\n' "${_dir}/sha256sums"
+    elif [ -s "${_dir}/SHA256SUMS.txt" ]; then
+        printf '%s\n' "${_dir}/SHA256SUMS.txt"
+    fi
+}
+
+# Попытка скачать sidecar .sha256 или SHA256SUMS рядом с прямым URL
+fetch_url_sha256_sidecar() {
+    _url="$1"
+    _out="$2"
+    rm -f "${_out}"
+    if http_get_file "${_url}.sha256" "${_out}" 0 && [ -s "${_out}" ]; then
+        return 0
+    fi
+    _base_url="$(printf '%s' "${_url}" | sed 's|/[^/]*$||')"
+    if [ -n "${_base_url}" ] && [ "${_base_url}" != "${_url}" ]; then
+        if http_get_file "${_base_url}/SHA256SUMS" "${_out}" 0 && [ -s "${_out}" ]; then
+            return 0
+        fi
+        if http_get_file "${_base_url}/sha256sums" "${_out}" 0 && [ -s "${_out}" ]; then
+            return 0
+        fi
+    fi
+    rm -f "${_out}"
+    return 1
+}
+
+# Запись проверенного .apk в локальный манифест packages.sha256
+record_verified_apk_sha256() {
+    _fname="$1"
+    _sha="$2"
+    [ -n "${_fname}" ] && [ -n "${_sha}" ] || return 1
+    mkdir -p "${STATE_DIR}"
+    _tmp_m="${PKG_SHA256_MANIFEST}.tmp"
+    if [ -f "${PKG_SHA256_MANIFEST}" ]; then
+        awk -v f="${_fname}" '$2 != f { print }' "${PKG_SHA256_MANIFEST}" > "${_tmp_m}"
+    else
+        : > "${_tmp_m}"
+    fi
+    printf '%s  %s\n' "${_sha}" "${_fname}" >> "${_tmp_m}"
+    mv "${_tmp_m}" "${PKG_SHA256_MANIFEST}"
+}
+
+# Проверка целостности ВСЕХ подготовленных .apk в каталоге по packages.sha256 (в т.ч. после перезагрузки)
+verify_staged_apks_manifest() {
+    _dir="$1"
+    _manifest="$2"
+
+    _apk_cnt=0
+    for _f in "${_dir}"/*.apk; do
+        [ -f "${_f}" ] || continue
+        _apk_cnt=$((_apk_cnt + 1))
+    done
+
+    if [ "${_apk_cnt}" -eq 0 ] && [ ! -s "${_manifest}" ]; then
+        return 0
+    fi
+
+    if [ ! -s "${_manifest}" ]; then
+        log_err "Обнаружено ${_apk_cnt} .apk в ${_dir}, но манифест контрольных сумм ${_manifest} отсутствует или пуст!"
+        return 1
+    fi
+
+    _bad=0
+    _listed_cnt=0
+    while IFS= read -r _line; do
+        [ -n "${_line}" ] || continue
+        _exp_sha="$(printf '%s\n' "${_line}" | awk '{ print tolower($1) }')"
+        _fname="$(printf '%s\n' "${_line}" | awk '{ print $2 }')"
+        [ -n "${_fname}" ] || continue
+        _listed_cnt=$((_listed_cnt + 1))
+
+        if ! is_valid_sha256_hex "${_exp_sha}"; then
+            log_err "Некорректная запись SHA-256 в ${_manifest}: ${_line}"
+            _bad=$((_bad + 1))
+            continue
+        fi
+        if [ ! -f "${_dir}/${_fname}" ]; then
+            log_err "Ожидаемый пакет из манифеста отсутствует: ${_dir}/${_fname}"
+            _bad=$((_bad + 1))
+            continue
+        fi
+        _cur_sha="$(calc_sha256 "${_dir}/${_fname}")"
+        if [ "${_cur_sha}" != "${_exp_sha}" ]; then
+            log_err "НАРУШЕНА ЦЕЛОСТНОСТЬ SHA-256 для ${_fname}: ожидалось ${_exp_sha}, получено ${_cur_sha}!"
+            _bad=$((_bad + 1))
+        fi
+    done < "${_manifest}"
+
+    # Проверяем, что в каталоге нет незарегистрированных .apk
+    for _f in "${_dir}"/*.apk; do
+        [ -f "${_f}" ] || continue
+        _bn="$(basename "${_f}")"
+        if ! awk -v f="${_bn}" '$2 == f { found=1; exit } END { exit(found ? 0 : 1) }' "${_manifest}"; then
+            log_err "Обнаружен неподтверждённый .apk вне манифеста ${_manifest}: ${_bn}!"
+            _bad=$((_bad + 1))
+        fi
+    done
+
+    if [ "${_bad}" -gt 0 ]; then
+        return 1
+    fi
+
+    log_ok "Манифест SHA-256 подтверждён: все ${_listed_cnt} .apk в ${_dir} совпадают с ${_manifest}."
     return 0
 }
 
@@ -694,7 +995,7 @@ github_extract_repo_from_webpage() {
 }
 
 # Поиск URL .apk ассета в GitHub Releases API (режим: "kernel" или "exact_version")
-# Возвращает: "<asset_name>\t<download_url>"
+# Возвращает: "<asset_name>\t<download_url>\t<digest>\t<sha256sums_url>"
 github_find_asset() {
     _repo="$1"
     _mode="$2"
@@ -753,14 +1054,33 @@ github_find_asset() {
                 let tag = rel?.tag_name || "";
                 let rname = rel?.name || "";
                 let assets = rel?.assets || [];
+
+                // Первый проход по ассетам релиза: ищем SHA256SUMS и *.apk.sha256 sidecars
+                let rel_sums = "";
+                let sidecars = {};
                 for (let a in assets) {
-                    let name = a?.name || "";
-                    let url  = a?.browser_download_url || "";
+                    let an = a?.name || "";
+                    let au = a?.browser_download_url || "";
+                    if (au == "") continue;
+                    let low = lc(an);
+                    if (match(low, /\.apk\.sha256(sum)?$/)) {
+                        let base_apk = replace(an, /\.sha256(sum)?$/i, "");
+                        sidecars[base_apk] = au;
+                    } else if (rel_sums == "" && match(low, /(^|[-_.])sha256(sums)?(\.txt)?$/)) {
+                        rel_sums = au;
+                    }
+                }
+
+                for (let a in assets) {
+                    let name   = a?.name || "";
+                    let url    = a?.browser_download_url || "";
+                    let digest = (type(a?.digest) == "string") ? a.digest : "";
+                    let sums_u = sidecars[name] || rel_sums || "";
                     if (url == "" || !match(name, /\.apk$/)) continue;
 
                     if (rx != null) {
                         if (!match(name, rx)) continue;
-                        print(name, "\t", url, "\n");
+                        print(name, "\t", url, "\t", digest, "\t", sums_u, "\n");
                         exit(0);
                     }
 
@@ -812,7 +1132,7 @@ github_find_asset() {
 
                     if (score > best_score) {
                         best_score = score;
-                        best = name + "\t" + url;
+                        best = name + "\t" + url + "\t" + digest + "\t" + sums_u;
                     }
                 }
             }
@@ -831,55 +1151,101 @@ github_find_asset() {
             -v tver="${EXPECTED_VERSION}" -v tkern="${EXPECTED_KERNEL}" -v arch="${DEVICE_ARCH}" \
             -v tmain="${_t_main}" -v tsub="${_t_sub}" -v re_s="${_expanded_re}" '
             /"tag_name"[[:space:]]*:/ {
-                s = $0; sub(/^.*"tag_name"[[:space:]]*:[[:space:]]*"/, "", s); sub(/".*$/, "", s); tag = s
+                s = $0; sub(/^.*"tag_name"[[:space:]]*:[[:space:]]*"/, "", s); sub(/".*$/, "", s)
+                rel_idx++
+                rel_tag[rel_idx] = s
+                aname = ""; adigest = ""; last_idx = 0
             }
             /"name"[[:space:]]*:/ {
-                s = $0; sub(/^.*"name"[[:space:]]*:[[:space:]]*"/, "", s); sub(/".*$/, "", s); aname = s
+                s = $0; sub(/^.*"name"[[:space:]]*:[[:space:]]*"/, "", s); sub(/".*$/, "", s)
+                aname = s; adigest = ""; last_idx = 0
+            }
+            /"digest"[[:space:]]*:/ {
+                if ($0 ~ /"digest"[[:space:]]*:[[:space:]]*"/) {
+                    d = $0; sub(/^.*"digest"[[:space:]]*:[[:space:]]*"/, "", d); sub(/".*$/, "", d)
+                    if (last_idx > 0 && a_name[last_idx] == aname) {
+                        a_dig[last_idx] = d
+                    } else {
+                        adigest = d
+                    }
+                }
             }
             /"browser_download_url"[[:space:]]*:/ {
                 u = $0; sub(/^.*"browser_download_url"[[:space:]]*:[[:space:]]*"/, "", u); sub(/".*$/, "", u)
-                if (aname !~ /\.apk$/) next
-                if (re_s != "") {
-                    if (aname ~ re_s) { printf "%s\t%s\n", aname, u; found=1; exit 0 }
-                    next
-                }
-                if (index(aname, pkg) == 0) next
-                ctx = tag " " aname
-                score = 0
-                if (mode == "kernel") {
-                    ok_v = (tver != "" && index(ctx, tver) > 0)
-                    ok_k = (tkern != "" && index(ctx, tkern) > 0)
-                    if (fver != "" && tver != "" && fver != tver && index(ctx, fver) > 0 && !ok_v) next
-                    if (fver != "" && tver != "" && fver != tver && fkern != "" && fkern == tkern) {
-                        if (!ok_v) next
-                    } else {
-                        if (!ok_v && !ok_k) next
-                    }
-                    if (ok_k) score += 20
-                    if (ok_v) score += 10
-                    ok_t = (tmain != "" && tsub != "" && index(ctx, tmain) > 0 && index(ctx, tsub) > 0)
-                    ok_a = (arch != "" && index(ctx, arch) > 0)
-                    if (!ok_t && !ok_a) next
-                    if (ok_t) score += 15
-                    if (ok_a) score += 10
-                } else {
-                    ok_e = (iver != "" && index(ctx, iver) > 0)
-                    ok_b = (ibase != "" && index(ctx, ibase) > 0)
-                    if (!ok_e && !ok_b) next
-                    score += (ok_e ? 25 : 10)
-                    if (arch != "" && index(aname, arch) > 0) score += 15
-                    else if (aname ~ /(all|noarch)/) score += 10
-                    else if (aname ~ /(x86_64|aarch64_|mips|arm_|riscv64|i386)/) next
-                    else score += 5
-                }
-                if (score > best_score) {
-                    best_score = score
-                    best = aname "\t" u
+                n_assets++
+                a_rel[n_assets]  = rel_idx
+                a_name[n_assets] = aname
+                a_url[n_assets]  = u
+                a_dig[n_assets]  = adigest
+                last_idx = n_assets
+                adigest = ""
+
+                low = tolower(aname)
+                if (low ~ /\.apk\.sha256(sum)?$/) {
+                    base = aname
+                    sub(/\.[Ss][Hh][Aa]256([Ss][Uu][Mm])?$/, "", base)
+                    sidecar[rel_idx SUBSEP base] = u
+                } else if (!(rel_idx in rel_sums) && low ~ /(^|[-_.])sha256(sums)?(\.txt)?$/) {
+                    rel_sums[rel_idx] = u
                 }
             }
             END {
-                if (found) exit 0
-                if (best != "") { print best; exit 0 }
+                best_score = -1
+                best = ""
+                for (i = 1; i <= n_assets; i++) {
+                    an = a_name[i]
+                    u  = a_url[i]
+                    dg = a_dig[i]
+                    r  = a_rel[i]
+                    tg = rel_tag[r]
+                    su = ((r SUBSEP an) in sidecar) ? sidecar[r SUBSEP an] : ((r in rel_sums) ? rel_sums[r] : "")
+
+                    if (an !~ /\.apk$/) continue
+                    if (re_s != "") {
+                        if (an ~ re_s) {
+                            printf "%s\t%s\t%s\t%s\n", an, u, dg, su
+                            exit 0
+                        }
+                        continue
+                    }
+                    if (index(an, pkg) == 0) continue
+                    ctx = tg " " an
+                    score = 0
+                    if (mode == "kernel") {
+                        ok_v = (tver != "" && index(ctx, tver) > 0)
+                        ok_k = (tkern != "" && index(ctx, tkern) > 0)
+                        if (fver != "" && tver != "" && fver != tver && index(ctx, fver) > 0 && !ok_v) continue
+                        if (fver != "" && tver != "" && fver != tver && fkern != "" && fkern == tkern) {
+                            if (!ok_v) continue
+                        } else {
+                            if (!ok_v && !ok_k) continue
+                        }
+                        if (ok_k) score += 20
+                        if (ok_v) score += 10
+                        ok_t = (tmain != "" && tsub != "" && index(ctx, tmain) > 0 && index(ctx, tsub) > 0)
+                        ok_a = (arch != "" && index(ctx, arch) > 0)
+                        if (!ok_t && !ok_a) continue
+                        if (ok_t) score += 15
+                        if (ok_a) score += 10
+                    } else {
+                        ok_e = (iver != "" && index(ctx, iver) > 0)
+                        ok_b = (ibase != "" && index(ctx, ibase) > 0)
+                        if (!ok_e && !ok_b) continue
+                        score += (ok_e ? 25 : 10)
+                        if (arch != "" && index(an, arch) > 0) score += 15
+                        else if (an ~ /(all|noarch)/) score += 10
+                        else if (an ~ /(x86_64|aarch64_|mips|arm_|riscv64|i386)/) continue
+                        else score += 5
+                    }
+                    if (score > best_score) {
+                        best_score = score
+                        best = an "\t" u "\t" dg "\t" su
+                    }
+                }
+                if (best != "") {
+                    print best
+                    exit 0
+                }
                 exit 1
             }
         ' "${_cache}"
@@ -908,22 +1274,66 @@ lookup_source_rules() {
     done < "${SOURCES_FILE}"
 }
 
-# Скачивание пакета из указанного URL apk-фида во временный каталог
+# Скачивание пакета из указанного URL apk-фида во временный каталог.
+# Устанавливает LAST_FETCH_TRUSTED=1 при успешной проверке криптоподписи индекса apk.
 fetch_from_feed_url() {
     _feed_url="$1"
     _pkg_spec="$2"
     _stage_dir="$3"
     _tmp_repo="${TMP_DIR}/upgrader-feed-$$.list"
     printf '%s\n' "${_feed_url}" > "${_tmp_repo}"
+    LAST_FETCH_TRUSTED=0
     _rc=1
     if apk fetch --repositories-file "${_tmp_repo}" --output "${_stage_dir}" "${_pkg_spec}" >/dev/null 2>&1; then
+        LAST_FETCH_TRUSTED=1
         _rc=0
     elif [ "${ALLOW_UNTRUSTED_FEEDS}" -eq 1 ] && \
          apk fetch --allow-untrusted --repositories-file "${_tmp_repo}" --output "${_stage_dir}" "${_pkg_spec}" >/dev/null 2>&1; then
+        LAST_FETCH_TRUSTED=0
         _rc=0
     fi
     rm -f "${_tmp_repo}"
     return "${_rc}"
+}
+
+# Скачивание пакета из системных фидов apk с фиксацией статуса подписи
+fetch_from_default_feeds() {
+    _pkg_spec="$1"
+    _stage_dir="$2"
+    LAST_FETCH_TRUSTED=0
+    if apk fetch --output "${_stage_dir}" "${_pkg_spec}" >/dev/null 2>&1; then
+        LAST_FETCH_TRUSTED=1
+        return 0
+    elif [ "${ALLOW_UNTRUSTED_FEEDS}" -eq 1 ] && \
+         apk fetch --allow-untrusted --output "${_stage_dir}" "${_pkg_spec}" >/dev/null 2>&1; then
+        LAST_FETCH_TRUSTED=0
+        return 0
+    fi
+    return 1
+}
+
+# Подтверждение SHA-256 для пакета, скачанного через apk fetch
+verify_feed_fetched_apk() {
+    _apk="$1"
+    _feed_url="$2"
+    _src_label="$3"
+
+    if [ "${LAST_FETCH_TRUSTED}" -eq 1 ]; then
+        VERIFIED_APK_SHA256="$(calc_sha256 "${_apk}")"
+        if ! is_valid_sha256_hex "${VERIFIED_APK_SHA256}"; then
+            log_err "Не удалось вычислить SHA-256 для $(basename "${_apk}")."
+            return 1
+        fi
+        log_ok "Подпись индекса apk подтверждена (${_src_label}): $(basename "${_apk}") (sha256=${VERIFIED_APK_SHA256})"
+        return 0
+    fi
+
+    _sums_url=""
+    if [ -n "${_feed_url}" ]; then
+        _fbase="$(printf '%s' "${_feed_url}" | sed 's|/[^/]*$||')"
+        [ -n "${_fbase}" ] && _sums_url="${_fbase}/SHA256SUMS"
+    fi
+    verify_apk_sha256 "${_apk}" "" "${_sums_url}" "${_src_label}(untrusted)"
 }
 
 # Автопоиск целевых URL в /etc/apk/repositories.d/*.list с заменой старой версии/ядра на целевую
@@ -958,10 +1368,12 @@ try_shifted_custom_feeds() {
             if fetch_from_feed_url "${_new_url}" "${_pkg}" "${_stage_dir}"; then
                 for _dl in "${_stage_dir}"/*.apk; do
                     [ -f "${_dl}" ] || continue
-                    if verify_kernel_apk "${_dl}" "${_pkg}"; then
+                    if verify_kernel_apk "${_dl}" "${_pkg}" && \
+                       verify_feed_fetched_apk "${_dl}" "${_new_url}" "shifted-feed"; then
                         mv "${_dl}" "${_dest_dir}/"
                         RESOLVED_FILE="$(basename "${_dl}")"
                         RESOLVED_SRC="shifted-feed:${_new_url}"
+                        RESOLVED_SHA256="${VERIFIED_APK_SHA256}"
                         return 0
                     fi
                 done
@@ -980,14 +1392,22 @@ resolve_kernel_dependent_pkg() {
     mkdir -p "${_stage}" "${_dest_dir}"
     RESOLVED_FILE=""
     RESOLVED_SRC=""
+    RESOLVED_SHA256=""
 
-    # 1. Локально положенный пользователем .apk в custom-apks (принимаем только если прошёл проверку целевого ядра!)
-    for _cand in "${CUSTOM_APK_DIR}/${_pkg}"-[0-9]*.apk "${CUSTOM_APK_DIR}/${_pkg}"_[0-9]*.apk "${CUSTOM_APK_DIR}/${_pkg}.apk"; do
+    # 1. Локально положенный пользователем .apk в custom-apks
+    # Поддерживаем все схемы именования (в т.ч. kmod-amneziawg_v25.12.7_*.apk);
+    # принадлежность пакету гарантируется строгой проверкой внутреннего name в verify_kernel_apk!
+    for _cand in "${CUSTOM_APK_DIR}/${_pkg}.apk" \
+                 "${CUSTOM_APK_DIR}/${_pkg}"-*.apk \
+                 "${CUSTOM_APK_DIR}/${_pkg}"_*.apk; do
         [ -f "${_cand}" ] || continue
-        if verify_kernel_apk "${_cand}" "${_pkg}"; then
+        _local_sums="$(find_local_sha256_file "${_cand}")"
+        if verify_kernel_apk "${_cand}" "${_pkg}" && \
+           verify_apk_sha256 "${_cand}" "" "${_local_sums}" "custom-apks"; then
             cp "${_cand}" "${_dest_dir}/"
             RESOLVED_FILE="$(basename "${_cand}")"
             RESOLVED_SRC="custom-apks"
+            RESOLVED_SHA256="${VERIFIED_APK_SHA256}"
             rm -rf "${_stage}"
             return 0
         fi
@@ -1000,18 +1420,23 @@ resolve_kernel_dependent_pkg() {
         printf '%s\n' "${_rules}" > "${_rules_file}"
         while IFS='|' read -r _stype _src _regex; do
             [ -n "${_stype}" ] || continue
-            rm -f "${_stage}"/*.apk 2>/dev/null || true
+            rm -f "${_stage}"/*.apk "${_stage}/sidecar.sha256" 2>/dev/null || true
             case "${_stype}" in
                 github)
                     _found="$(github_find_asset "${_src}" "kernel" "${_pkg}" "${_inst_ver}" "${_regex}" || true)"
                     if [ -n "${_found}" ]; then
                         _aname="$(printf '%s' "${_found}" | cut -f1)"
                         _aurl="$(printf '%s' "${_found}" | cut -f2)"
+                        _adigest="$(printf '%s' "${_found}" | cut -f3)"
+                        _asums="$(printf '%s' "${_found}" | cut -f4)"
                         log_info "Найден релиз на GitHub (${_src}): ${_aname}"
-                        if http_get_file "${_aurl}" "${_stage}/${_aname}" 0 && verify_kernel_apk "${_stage}/${_aname}" "${_pkg}"; then
+                        if http_get_file "${_aurl}" "${_stage}/${_aname}" 0 && \
+                           verify_apk_sha256 "${_stage}/${_aname}" "${_adigest}" "${_asums}" "github:${_src}" && \
+                           verify_kernel_apk "${_stage}/${_aname}" "${_pkg}"; then
                             mv "${_stage}/${_aname}" "${_dest_dir}/"
                             RESOLVED_FILE="${_aname}"
                             RESOLVED_SRC="github:${_src}"
+                            RESOLVED_SHA256="${VERIFIED_APK_SHA256}"
                             rm -rf "${_stage}"
                             return 0
                         fi
@@ -1023,10 +1448,12 @@ resolve_kernel_dependent_pkg() {
                     if fetch_from_feed_url "${_furl}" "${_pkg}" "${_stage}"; then
                         for _dl in "${_stage}"/*.apk; do
                             [ -f "${_dl}" ] || continue
-                            if verify_kernel_apk "${_dl}" "${_pkg}"; then
+                            if verify_kernel_apk "${_dl}" "${_pkg}" && \
+                               verify_feed_fetched_apk "${_dl}" "${_furl}" "feed:${_furl}"; then
                                 mv "${_dl}" "${_dest_dir}/"
                                 RESOLVED_FILE="$(basename "${_dl}")"
                                 RESOLVED_SRC="feed:${_furl}"
+                                RESOLVED_SHA256="${VERIFIED_APK_SHA256}"
                                 rm -rf "${_stage}"
                                 return 0
                             fi
@@ -1038,12 +1465,20 @@ resolve_kernel_dependent_pkg() {
                     _aname="$(basename "${_durl}")"
                     case "${_aname}" in *.apk) ;; *) _aname="${_pkg}-${EXPECTED_VERSION}.apk" ;; esac
                     log_info "Пробуем прямой URL из sources.conf: ${_durl}"
-                    if http_get_file "${_durl}" "${_stage}/${_aname}" 0 && verify_kernel_apk "${_stage}/${_aname}" "${_pkg}"; then
-                        mv "${_stage}/${_aname}" "${_dest_dir}/"
-                        RESOLVED_FILE="${_aname}"
-                        RESOLVED_SRC="url:${_durl}"
-                        rm -rf "${_stage}"
-                        return 0
+                    if http_get_file "${_durl}" "${_stage}/${_aname}" 0; then
+                        _sidecar=""
+                        if fetch_url_sha256_sidecar "${_durl}" "${_stage}/sidecar.sha256"; then
+                            _sidecar="${_stage}/sidecar.sha256"
+                        fi
+                        if verify_apk_sha256 "${_stage}/${_aname}" "" "${_sidecar}" "url:${_durl}" && \
+                           verify_kernel_apk "${_stage}/${_aname}" "${_pkg}"; then
+                            mv "${_stage}/${_aname}" "${_dest_dir}/"
+                            RESOLVED_FILE="${_aname}"
+                            RESOLVED_SRC="url:${_durl}"
+                            RESOLVED_SHA256="${VERIFIED_APK_SHA256}"
+                            rm -rf "${_stage}"
+                            return 0
+                        fi
                     fi
                     ;;
             esac
@@ -1064,11 +1499,16 @@ resolve_kernel_dependent_pkg() {
         if [ -n "${_found}" ]; then
             _aname="$(printf '%s' "${_found}" | cut -f1)"
             _aurl="$(printf '%s' "${_found}" | cut -f2)"
+            _adigest="$(printf '%s' "${_found}" | cut -f3)"
+            _asums="$(printf '%s' "${_found}" | cut -f4)"
             log_info "Найден подходящий ассет на GitHub (${_gh_repo}): ${_aname}"
-            if http_get_file "${_aurl}" "${_stage}/${_aname}" 0 && verify_kernel_apk "${_stage}/${_aname}" "${_pkg}"; then
+            if http_get_file "${_aurl}" "${_stage}/${_aname}" 0 && \
+               verify_apk_sha256 "${_stage}/${_aname}" "${_adigest}" "${_asums}" "github-auto:${_gh_repo}" && \
+               verify_kernel_apk "${_stage}/${_aname}" "${_pkg}"; then
                 mv "${_stage}/${_aname}" "${_dest_dir}/"
                 RESOLVED_FILE="${_aname}"
                 RESOLVED_SRC="github-auto:${_gh_repo}"
+                RESOLVED_SHA256="${VERIFIED_APK_SHA256}"
                 rm -rf "${_stage}"
                 return 0
             fi
@@ -1079,14 +1519,15 @@ resolve_kernel_dependent_pkg() {
     if [ -n "${FROM_VERSION}" ] && [ "${FROM_VERSION}" = "${EXPECTED_VERSION}" ] && \
        [ -n "${FROM_KERNEL}" ] && [ "${FROM_KERNEL}" = "${EXPECTED_KERNEL}" ]; then
         rm -f "${_stage}"/*.apk 2>/dev/null || true
-        if apk fetch --output "${_stage}" "${_pkg}" >/dev/null 2>&1 || \
-           { [ "${ALLOW_UNTRUSTED_FEEDS}" -eq 1 ] && apk fetch --allow-untrusted --output "${_stage}" "${_pkg}" >/dev/null 2>&1; }; then
+        if fetch_from_default_feeds "${_pkg}" "${_stage}"; then
             for _dl in "${_stage}"/*.apk; do
                 [ -f "${_dl}" ] || continue
-                if verify_kernel_apk "${_dl}" "${_pkg}"; then
+                if verify_kernel_apk "${_dl}" "${_pkg}" && \
+                   verify_feed_fetched_apk "${_dl}" "" "apk-feed(same-version)"; then
                     mv "${_dl}" "${_dest_dir}/"
                     RESOLVED_FILE="$(basename "${_dl}")"
                     RESOLVED_SRC="apk-feed(same-version)"
+                    RESOLVED_SHA256="${VERIFIED_APK_SHA256}"
                     rm -rf "${_stage}"
                     return 0
                 fi
@@ -1106,19 +1547,21 @@ resolve_kernel_independent_pkg() {
     mkdir -p "${_stage}"
     RESOLVED_FILE=""
     RESOLVED_SRC=""
+    RESOLVED_SHA256=""
 
-    _inst_base="$(printf '%s' "${_inst_ver}" | sed 's/-r[0-9][0-9]*$//')"
-
-    # 1. Локальный каталог custom-apks (сначала ищем точное совпадение версии!)
+    # 1. Локальный каталог custom-apks (поддерживает любые суффиксы, проверяет name/arch/version/SHA-256)
     if [ -n "${_inst_ver}" ]; then
-        for _cand in "${CUSTOM_APK_DIR}/${_pkg}-${_inst_ver}"*.apk \
-                     "${CUSTOM_APK_DIR}/${_pkg}_${_inst_ver}"*.apk \
-                     "${CUSTOM_APK_DIR}/${_pkg}-${_inst_base}"*.apk; do
+        for _cand in "${CUSTOM_APK_DIR}/${_pkg}.apk" \
+                     "${CUSTOM_APK_DIR}/${_pkg}"-*.apk \
+                     "${CUSTOM_APK_DIR}/${_pkg}"_*.apk; do
             [ -f "${_cand}" ] || continue
-            if verify_exact_version_apk "${_cand}" "${_pkg}" "${_inst_ver}"; then
+            _local_sums="$(find_local_sha256_file "${_cand}")"
+            if verify_exact_version_apk "${_cand}" "${_pkg}" "${_inst_ver}" && \
+               verify_apk_sha256 "${_cand}" "" "${_local_sums}" "custom-apks"; then
                 cp "${_cand}" "${PKG_DIR}/"
                 RESOLVED_FILE="$(basename "${_cand}")"
                 RESOLVED_SRC="custom-apks(exact)"
+                RESOLVED_SHA256="${VERIFIED_APK_SHA256}"
                 rm -rf "${_stage}"
                 return 0
             fi
@@ -1129,14 +1572,15 @@ resolve_kernel_independent_pkg() {
     if [ -n "${_inst_ver}" ]; then
         _spec="${_pkg}=${_inst_ver}"
         rm -f "${_stage}"/*.apk 2>/dev/null || true
-        if apk fetch --output "${_stage}" "${_spec}" >/dev/null 2>&1 || \
-           { [ "${ALLOW_UNTRUSTED_FEEDS}" -eq 1 ] && apk fetch --allow-untrusted --output "${_stage}" "${_spec}" >/dev/null 2>&1; }; then
+        if fetch_from_default_feeds "${_spec}" "${_stage}"; then
             for _dl in "${_stage}"/*.apk; do
                 [ -f "${_dl}" ] || continue
-                if verify_exact_version_apk "${_dl}" "${_pkg}" "${_inst_ver}"; then
+                if verify_exact_version_apk "${_dl}" "${_pkg}" "${_inst_ver}" && \
+                   verify_feed_fetched_apk "${_dl}" "" "apk-feed(exact=${_inst_ver})"; then
                     mv "${_dl}" "${PKG_DIR}/"
                     RESOLVED_FILE="$(basename "${_dl}")"
                     RESOLVED_SRC="apk-feed(exact=${_inst_ver})"
+                    RESOLVED_SHA256="${VERIFIED_APK_SHA256}"
                     rm -rf "${_stage}"
                     return 0
                 fi
@@ -1151,18 +1595,23 @@ resolve_kernel_independent_pkg() {
         printf '%s\n' "${_rules}" > "${_rules_file}"
         while IFS='|' read -r _stype _src _regex; do
             [ -n "${_stype}" ] || continue
-            rm -f "${_stage}"/*.apk 2>/dev/null || true
+            rm -f "${_stage}"/*.apk "${_stage}/sidecar.sha256" 2>/dev/null || true
             case "${_stype}" in
                 github)
                     _found="$(github_find_asset "${_src}" "exact_version" "${_pkg}" "${_inst_ver}" "${_regex}" || true)"
                     if [ -n "${_found}" ]; then
                         _aname="$(printf '%s' "${_found}" | cut -f1)"
                         _aurl="$(printf '%s' "${_found}" | cut -f2)"
+                        _adigest="$(printf '%s' "${_found}" | cut -f3)"
+                        _asums="$(printf '%s' "${_found}" | cut -f4)"
                         log_info "Найдена установленная версия на GitHub (${_src}): ${_aname}"
-                        if http_get_file "${_aurl}" "${_stage}/${_aname}" 0 && verify_exact_version_apk "${_stage}/${_aname}" "${_pkg}" "${_inst_ver}"; then
+                        if http_get_file "${_aurl}" "${_stage}/${_aname}" 0 && \
+                           verify_apk_sha256 "${_stage}/${_aname}" "${_adigest}" "${_asums}" "github:${_src}" && \
+                           verify_exact_version_apk "${_stage}/${_aname}" "${_pkg}" "${_inst_ver}"; then
                             mv "${_stage}/${_aname}" "${PKG_DIR}/"
                             RESOLVED_FILE="${_aname}"
                             RESOLVED_SRC="github:${_src}(exact)"
+                            RESOLVED_SHA256="${VERIFIED_APK_SHA256}"
                             rm -rf "${_stage}"
                             return 0
                         fi
@@ -1172,12 +1621,20 @@ resolve_kernel_independent_pkg() {
                     _durl="$(expand_source_template "${_src}" "${_pkg}" "${_inst_ver}")"
                     _aname="$(basename "${_durl}")"
                     case "${_aname}" in *.apk) ;; *) _aname="${_pkg}-${_inst_ver}.apk" ;; esac
-                    if http_get_file "${_durl}" "${_stage}/${_aname}" 0 && verify_exact_version_apk "${_stage}/${_aname}" "${_pkg}" "${_inst_ver}"; then
-                        mv "${_stage}/${_aname}" "${PKG_DIR}/"
-                        RESOLVED_FILE="${_aname}"
-                        RESOLVED_SRC="url:${_durl}"
-                        rm -rf "${_stage}"
-                        return 0
+                    if http_get_file "${_durl}" "${_stage}/${_aname}" 0; then
+                        _sidecar=""
+                        if fetch_url_sha256_sidecar "${_durl}" "${_stage}/sidecar.sha256"; then
+                            _sidecar="${_stage}/sidecar.sha256"
+                        fi
+                        if verify_apk_sha256 "${_stage}/${_aname}" "" "${_sidecar}" "url:${_durl}" && \
+                           verify_exact_version_apk "${_stage}/${_aname}" "${_pkg}" "${_inst_ver}"; then
+                            mv "${_stage}/${_aname}" "${PKG_DIR}/"
+                            RESOLVED_FILE="${_aname}"
+                            RESOLVED_SRC="url:${_durl}"
+                            RESOLVED_SHA256="${VERIFIED_APK_SHA256}"
+                            rm -rf "${_stage}"
+                            return 0
+                        fi
                     fi
                     ;;
                 feed)
@@ -1186,10 +1643,12 @@ resolve_kernel_independent_pkg() {
                     if fetch_from_feed_url "${_furl}" "${_spec}" "${_stage}"; then
                         for _dl in "${_stage}"/*.apk; do
                             [ -f "${_dl}" ] || continue
-                            if verify_exact_version_apk "${_dl}" "${_pkg}" "${_inst_ver}"; then
+                            if verify_exact_version_apk "${_dl}" "${_pkg}" "${_inst_ver}" && \
+                               verify_feed_fetched_apk "${_dl}" "${_furl}" "feed:${_furl}"; then
                                 mv "${_dl}" "${PKG_DIR}/"
                                 RESOLVED_FILE="$(basename "${_dl}")"
                                 RESOLVED_SRC="feed:${_furl}(exact)"
+                                RESOLVED_SHA256="${VERIFIED_APK_SHA256}"
                                 rm -rf "${_stage}"
                                 return 0
                             fi
@@ -1207,11 +1666,16 @@ resolve_kernel_independent_pkg() {
         if [ -n "${_found}" ]; then
             _aname="$(printf '%s' "${_found}" | cut -f1)"
             _aurl="$(printf '%s' "${_found}" | cut -f2)"
+            _adigest="$(printf '%s' "${_found}" | cut -f3)"
+            _asums="$(printf '%s' "${_found}" | cut -f4)"
             log_info "Найдена установленная версия в GitHub Releases (${_gh_repo}): ${_aname}"
-            if http_get_file "${_aurl}" "${_stage}/${_aname}" 0 && verify_exact_version_apk "${_stage}/${_aname}" "${_pkg}" "${_inst_ver}"; then
+            if http_get_file "${_aurl}" "${_stage}/${_aname}" 0 && \
+               verify_apk_sha256 "${_stage}/${_aname}" "${_adigest}" "${_asums}" "github-auto:${_gh_repo}" && \
+               verify_exact_version_apk "${_stage}/${_aname}" "${_pkg}" "${_inst_ver}"; then
                 mv "${_stage}/${_aname}" "${PKG_DIR}/"
                 RESOLVED_FILE="${_aname}"
                 RESOLVED_SRC="github-auto:${_gh_repo}(exact)"
+                RESOLVED_SHA256="${VERIFIED_APK_SHA256}"
                 rm -rf "${_stage}"
                 return 0
             fi
@@ -1221,16 +1685,19 @@ resolve_kernel_independent_pkg() {
     # 5. Fallback на актуальную версию из фида ТОЛЬКО если пользователь явно включил --allow-newer-fallback
     if [ "${ALLOW_NEWER_FALLBACK}" -eq 1 ]; then
         rm -f "${_stage}"/*.apk 2>/dev/null || true
-        if apk fetch --output "${_stage}" "${_pkg}" >/dev/null 2>&1 || \
-           { [ "${ALLOW_UNTRUSTED_FEEDS}" -eq 1 ] && apk fetch --allow-untrusted --output "${_stage}" "${_pkg}" >/dev/null 2>&1; }; then
+        if fetch_from_default_feeds "${_pkg}" "${_stage}"; then
             for _dl in "${_stage}"/*.apk; do
                 [ -f "${_dl}" ] || continue
-                mv "${_dl}" "${PKG_DIR}/"
-                RESOLVED_FILE="$(basename "${_dl}")"
-                RESOLVED_SRC="apk-feed(newer-fallback)"
-                log_warn "Точная версия ${_pkg}=${_inst_ver} не найдена — скачана актуальная из фида (--allow-newer-fallback): ${RESOLVED_FILE}"
-                rm -rf "${_stage}"
-                return 0
+                if verify_exact_version_apk "${_dl}" "${_pkg}" "" && \
+                   verify_feed_fetched_apk "${_dl}" "" "apk-feed(newer-fallback)"; then
+                    mv "${_dl}" "${PKG_DIR}/"
+                    RESOLVED_FILE="$(basename "${_dl}")"
+                    RESOLVED_SRC="apk-feed(newer-fallback)"
+                    RESOLVED_SHA256="${VERIFIED_APK_SHA256}"
+                    log_warn "Точная версия ${_pkg}=${_inst_ver} не найдена — скачана актуальная из фида (--allow-newer-fallback): ${RESOLVED_FILE}"
+                    rm -rf "${_stage}"
+                    return 0
+                fi
             done
         fi
     fi
@@ -1346,6 +1813,7 @@ register_sysupgrade_paths() {
     {
         printf '%s\n' "${SYSUPGRADE_MARKER_BEGIN}"
         printf '%s\n' "${BASE_DIR}"
+        printf '%s\n' "${BIN_LINK}"
         printf '%s\n' "${INIT_SCRIPT}"
         printf '%s\n' "${RC_LINK}"
         printf '%s\n' "${UCI_DEFAULTS_HOOK}"
@@ -1389,11 +1857,15 @@ enable_auto_resume() {
     mkdir -p "$(dirname "${RC_LINK}")" "$(dirname "${UCI_DEFAULTS_HOOK}")"
     ln -sf "../init.d/openwrt-upgrader" "${RC_LINK}"
 
-    # Страховочный uci-defaults хук на случай, если симлинк в /etc/rc.d не перенёсся
+    # Страховочный uci-defaults хук на случай, если симлинки в /etc/rc.d или /usr/sbin не перенеслись
     cat > "${UCI_DEFAULTS_HOOK}" <<EOF
 #!/bin/sh
 if [ -x "${INIT_SCRIPT}" ] && [ ! -e "${RC_LINK}" ]; then
     ln -sf "../init.d/openwrt-upgrader" "${RC_LINK}"
+fi
+if [ -x "${SCRIPT_INSTALLED}" ] && [ ! -e "${BIN_LINK}" ]; then
+    mkdir -p "$(dirname "${BIN_LINK}")"
+    ln -sf "${SCRIPT_INSTALLED}" "${BIN_LINK}"
 fi
 exit 0
 EOF
@@ -1498,6 +1970,13 @@ capture_system_snapshot() {
 # СТАДИЯ 1: Pre-flight, бэкап, анализ пакетов, сборка, скачивание .apk, прошивка
 # ==============================================================================
 
+is_branch_25_12() {
+    case "$1" in
+        25.12|25.12.*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 preflight_checks() {
     log_step "Этап 0: Предварительные проверки системы"
 
@@ -1516,12 +1995,19 @@ preflight_checks() {
     if [ -f "${ETC_DIR}/openwrt_release" ]; then
         _rel="$(awk -F"'" '/^DISTRIB_RELEASE=/ { print $2 }' "${ETC_DIR}/openwrt_release")"
         log_info "Текущая версия OpenWrt (openwrt_release): ${_rel:-неизвестно}"
-        case "${_rel}" in
-            25.12*) ;;
-            *)
-                log_warn "Обнаружена версия '${_rel}', отличная от 25.12.x. Продолжаем с осторожностью."
-                ;;
-        esac
+        if [ -n "${_rel}" ] && ! is_branch_25_12 "${_rel}"; then
+            if [ "${ALLOW_BRANCH_CHANGE}" -ne 1 ]; then
+                die "Текущая версия OpenWrt '${_rel}' не относится к ветке 25.12.x! Переход между ветками заблокирован по умолчанию (используйте --allow-branch-change на свой риск)."
+            fi
+            log_warn "Обнаружена версия '${_rel}', отличная от 25.12.x (разрешено флагом --allow-branch-change)."
+        fi
+    fi
+
+    if [ -n "${TARGET_VERSION}" ] && ! is_branch_25_12 "${TARGET_VERSION}"; then
+        if [ "${ALLOW_BRANCH_CHANGE}" -ne 1 ]; then
+            die "Запрошенная целевая версия '${TARGET_VERSION}' выходит за пределы ветки 25.12.x! Переход между ветками заблокирован по умолчанию (используйте --allow-branch-change при необходимости)."
+        fi
+        log_warn "Запрошен переход за пределы ветки 25.12.x: '${TARGET_VERSION}' (--allow-branch-change)."
     fi
 
     if ! command -v owut >/dev/null 2>&1; then
@@ -1566,7 +2052,9 @@ step_backup() {
     FROM_VERSION="$(json_board_field "${SNAP_DIR}/board_before.json" "version")"
     FROM_REVISION="$(json_board_field "${SNAP_DIR}/board_before.json" "revision")"
     FROM_KERNEL="$(json_board_field "${SNAP_DIR}/board_before.json" "kernel")"
-    log_info "Исходная система: OpenWrt ${FROM_VERSION:-?} (${FROM_REVISION:-?}), kernel ${FROM_KERNEL:-?}"
+    EXPECTED_BOARD_NAME="$(json_board_field "${SNAP_DIR}/board_before.json" "board_name")"
+    [ -n "${FROM_KERNEL_PKG_VER:-}" ] || FROM_KERNEL_PKG_VER="$(get_installed_pkg_version "kernel")"
+    log_info "Исходная система: OpenWrt ${FROM_VERSION:-?} (${FROM_REVISION:-?}), kernel ${FROM_KERNEL:-?}, board=${EXPECTED_BOARD_NAME:-?}"
 
     # Временно убираем записи upgrader из sysupgrade.conf, чтобы бэкап не был рекурсивным
     unregister_sysupgrade_paths
@@ -1619,6 +2107,9 @@ run_owut_cmd() {
     _subcmd="$1"
     _remove_csv="$2"
     set -- owut "${_subcmd}" --verbose
+    if [ "${_subcmd}" = "check" ] || [ "${_subcmd}" = "download" ]; then
+        [ -n "${OWUT_REPOSITORIES_MODE}" ] && set -- "$@" --repositories-mode "${OWUT_REPOSITORIES_MODE}"
+    fi
     [ -n "${TARGET_VERSION}" ]   && set -- "$@" --version-to "${TARGET_VERSION}"
     [ "${FORCE_BUILD}" -eq 1 ]   && set -- "$@" --force
     [ -n "${_remove_csv}" ]      && set -- "$@" --remove "${_remove_csv}"
@@ -1655,7 +2146,7 @@ step_check_packages_and_plan() {
         }' "${_clean_log}")"
     fi
     EXPECTED_VERSION="$(awk '/^Version-to[[:space:]]+/ { print $2; exit }' "${_clean_log}")"
-    EXPECTED_REVISION="$(awk '/^Version-to[[:space:]]+/ { print $3; exit }' "${_clean_log}")"
+    EXPECTED_REVISION="$(awk '/^Version-to[[:space:]]+/ { if ($3 !~ /^\(/) print $3; exit }' "${_clean_log}")"
     EXPECTED_KERNEL="$(awk '/^Version-to[[:space:]]+/ {
         if (match($0, /\(kernel [^)]+\)/)) {
             s = substr($0, RSTART + 8, RLENGTH - 9)
@@ -1665,6 +2156,14 @@ step_check_packages_and_plan() {
     }' "${_clean_log}")"
 
     log_info "Целевая сборка: OpenWrt ${EXPECTED_VERSION:-?} (${EXPECTED_REVISION:-?}), kernel ${EXPECTED_KERNEL:-?}"
+
+    if [ -n "${EXPECTED_VERSION}" ] && ! is_branch_25_12 "${EXPECTED_VERSION}"; then
+        if [ "${ALLOW_BRANCH_CHANGE}" -ne 1 ]; then
+            rm -f "${_clean_log}"
+            die "owut вернул целевую версию '${EXPECTED_VERSION}', выходящую за пределы ветки 25.12.x! Переход между ветками заблокирован (используйте -V 25.12 или --allow-branch-change)."
+        fi
+        log_warn "Целевая сборка '${EXPECTED_VERSION}' выходит за пределы ветки 25.12.x (--allow-branch-change)."
+    fi
 
     # Извлекаем пакеты со статусом "missing to-version" (отсутствуют на ASU-сервере)
     _missing_asu_file="${STATE_DIR}/missing_in_asu.list"
@@ -1831,6 +2330,62 @@ step_build_firmware() {
     log_ok "Образ прошивки собран, скачан и верифицирован: ${IMAGE_PATH} (${_img_kb} KiB)"
 }
 
+# Рекурсивный (BFS) расчёт всех транзитивных зависимостей отложенных пакетов,
+# которых нет в манифесте новой прошивки (защита от циклов, до глубины 20).
+resolve_transitive_missing_deps() {
+    _seed="$1"
+    _mf="$2"
+    _out="$3"
+    _q="${TMP_DIR}/deps-queue-$$"
+    _next="${TMP_DIR}/deps-next-$$"
+    _seen="${TMP_DIR}/deps-seen-$$"
+    _raw="${TMP_DIR}/deps-raw-$$"
+
+    sort -u "${_seed}" > "${_seen}"
+    cp "${_seen}" "${_q}"
+
+    _depth=0
+    while [ -s "${_q}" ] && [ "${_depth}" -lt 20 ]; do
+        _depth=$((_depth + 1))
+        : > "${_raw}"
+        while IFS= read -r _p; do
+            [ -n "${_p}" ] || continue
+            apk info -R "${_p}" 2>/dev/null | awk '
+                NR == 1 && /depends on:/ { next }
+                /^[[:space:]]*$/ { next }
+                {
+                    dep = $1
+                    # Пропускаем виртуальные so:/cmd:/pc: зависимости и сам пакет kernel
+                    if (dep ~ /^(so|cmd|pc):/) next
+                    sub(/[=<>~@].*$/, "", dep)
+                    if (dep == "" || dep == "kernel") next
+                    print dep
+                }
+            ' >> "${_raw}"
+        done < "${_q}"
+
+        sort -u "${_raw}" | awk '
+            FILENAME == ARGV[1] { mf[$0]=1; next }
+            FILENAME == ARGV[2] { seen[$0]=1; next }
+            NF && !($0 in mf) && !($0 in seen) { print }
+        ' "${_mf}" "${_seen}" - > "${_next}"
+
+        if [ -s "${_next}" ]; then
+            cat "${_next}" >> "${_seen}"
+            sort -u "${_seen}" > "${_seen}.tmp"
+            mv "${_seen}.tmp" "${_seen}"
+        fi
+        mv "${_next}" "${_q}"
+    done
+
+    awk '
+        FILENAME == ARGV[1] { mf[$0]=1; next }
+        NF && !($0 in mf) { print }
+    ' "${_mf}" "${_seen}" | sort -u > "${_out}"
+
+    rm -f "${_q}" "${_next}" "${_seen}" "${_seen}.tmp" "${_raw}"
+}
+
 step_fetch_missing_packages() {
     log_step "Этап 4: Сверка манифеста и скачивание невключённых пакетов в память роутера"
 
@@ -1850,6 +2405,7 @@ step_fetch_missing_packages() {
     : > "${_deferred_resolved}"
     : > "${_missing_dl}"
     : > "${_missing_reasons}"
+    : > "${PKG_SHA256_MANIFEST}"
 
     # Определяем платформу, архитектуру и точный vermagic целевого ядра
     DEVICE_ARCH="$(get_device_arch)"
@@ -1906,27 +2462,12 @@ step_fetch_missing_packages() {
         fi
     done < "${_deferred_list}"
 
-    # Дополнительно вычисляем зависимости этих пакетов, которых также нет в манифесте
-    {
-        cat "${_deferred_list}"
-        while IFS= read -r _p; do
-            apk info -R "${_p}" 2>/dev/null | awk '
-                NR == 1 && /depends on:/ { next }
-                /^[[:space:]]*$/ { next }
-                {
-                    dep = $1
-                    # Пропускаем виртуальные so:/cmd:/pc: зависимости и сам пакет kernel
-                    if (dep ~ /^(so|cmd|pc):/) next
-                    sub(/[=<>~@].*$/, "", dep)
-                    if (dep == "" || dep == "kernel") next
-                    print dep
-                }
-            '
-        done < "${_deferred_list}"
-    } | sort -u | awk '
-        FILENAME==ARGV[1] { mf[$0]=1; next }
-        NF && !($0 in mf) { print }
-    ' "${_manifest_pkgs}" - > "${_deferred_deps}"
+    # Рекурсивно вычисляем все вложенные зависимости этих пакетов, которых также нет в манифесте
+    resolve_transitive_missing_deps "${_deferred_list}" "${_manifest_pkgs}" "${_deferred_deps}"
+    _deps_total="$(wc -l < "${_deferred_deps}" | tr -d ' ')"
+    if [ "${_deps_total}" -gt "${_def_cnt}" ]; then
+        log_info "С учётом транзитивных зависимостей к подготовке: ${_deps_total} пакет(ов)."
+    fi
 
     # Обновляем индексы apk (чтобы apk fetch видел актуальные фиды, в т.ч. customfeeds)
     log_info "Обновляем индексы репозиториев apk..."
@@ -1953,26 +2494,28 @@ step_fetch_missing_packages() {
         if is_kernel_dependent_pkg "${_pkg}"; then
             log_info "[KERNEL-DEP] Проверяем и скачиваем '${_pkg}' под OpenWrt ${EXPECTED_VERSION:-?} / kernel=${TARGET_KERNEL_PKG_VER:-${EXPECTED_KERNEL:-?}}..."
             if resolve_kernel_dependent_pkg "${_pkg}" "${_inst_ver}" "${PKG_DIR}"; then
-                log_ok "[KERNEL-DEP] Подготовлен '${_pkg}': ${RESOLVED_FILE} (источник: ${RESOLVED_SRC})"
+                record_verified_apk_sha256 "${RESOLVED_FILE}" "${RESOLVED_SHA256}"
+                log_ok "[KERNEL-DEP] Подготовлен '${_pkg}': ${RESOLVED_FILE} (источник: ${RESOLVED_SRC}, sha256: ${RESOLVED_SHA256})"
                 printf '%s\tkernel\t%s\t%s\t%s\n' "${_pkg}" "${TARGET_KERNEL_PKG_VER:-${EXPECTED_KERNEL}}" "${RESOLVED_SRC}" "${RESOLVED_FILE}" >> "${_deferred_resolved}"
                 _fetched_cnt=$((_fetched_cnt + 1))
             else
-                log_err "[KERNEL-DEP] НЕ найдена совместимая сборка '${_pkg}' под целевое ядро ${TARGET_KERNEL_PKG_VER:-${EXPECTED_KERNEL:-?}} / OpenWrt ${EXPECTED_VERSION:-?}!"
+                log_err "[KERNEL-DEP] НЕ найдена совместимая и проверенная по SHA-256 сборка '${_pkg}' под целевое ядро ${TARGET_KERNEL_PKG_VER:-${EXPECTED_KERNEL:-?}} / OpenWrt ${EXPECTED_VERSION:-?}!"
                 printf '%s\n' "${_pkg}" >> "${_missing_dl}"
-                printf '%s\t[KERNEL-DEP] нет совместимой сборки под OpenWrt %s / kernel=%s (добавьте источник в %s или .apk в %s)\n' \
+                printf '%s\t[KERNEL-DEP] нет совместимой/проверенной сборки под OpenWrt %s / kernel=%s (добавьте источник в %s или .apk + .sha256 в %s)\n' \
                     "${_pkg}" "${EXPECTED_VERSION:-?}" "${TARGET_KERNEL_PKG_VER:-${EXPECTED_KERNEL:-?}}" "${SOURCES_FILE}" "${CUSTOM_APK_DIR}" >> "${_missing_reasons}"
                 _failed_kernel_cnt=$((_failed_kernel_cnt + 1))
             fi
         else
             log_info "[EXACT-VER] Скачиваем установленную версию '${_pkg}' (${_inst_ver:-любая})..."
             if resolve_kernel_independent_pkg "${_pkg}" "${_inst_ver}"; then
-                log_ok "[EXACT-VER] Подготовлен '${_pkg}': ${RESOLVED_FILE} (источник: ${RESOLVED_SRC})"
+                record_verified_apk_sha256 "${RESOLVED_FILE}" "${RESOLVED_SHA256}"
+                log_ok "[EXACT-VER] Подготовлен '${_pkg}': ${RESOLVED_FILE} (источник: ${RESOLVED_SRC}, sha256: ${RESOLVED_SHA256})"
                 printf '%s\texact\t%s\t%s\t%s\n' "${_pkg}" "${_inst_ver}" "${RESOLVED_SRC}" "${RESOLVED_FILE}" >> "${_deferred_resolved}"
                 _fetched_cnt=$((_fetched_cnt + 1))
             else
-                log_err "[EXACT-VER] НЕ удалось скачать установленную версию '${_pkg}=${_inst_ver}'!"
+                log_err "[EXACT-VER] НЕ удалось скачать/проверить установленную версию '${_pkg}=${_inst_ver}'!"
                 printf '%s\n' "${_pkg}" >> "${_missing_dl}"
-                printf '%s\t[EXACT-VER] не найдена точная версия %s (положите .apk в %s, укажите источник в %s или используйте --allow-newer-fallback)\n' \
+                printf '%s\t[EXACT-VER] не найдена или не прошла SHA-256 точная версия %s (положите .apk + .sha256 в %s, укажите источник в %s или используйте --allow-newer-fallback)\n' \
                     "${_pkg}" "${_inst_ver:-?}" "${CUSTOM_APK_DIR}" "${SOURCES_FILE}" >> "${_missing_reasons}"
                 _failed_exact_cnt=$((_failed_exact_cnt + 1))
             fi
@@ -2000,9 +2543,149 @@ step_fetch_missing_packages() {
         fi
 
         if [ "${_failed_exact_cnt}" -gt 0 ] && [ "${ALLOW_MISSING_DOWNLOAD}" -ne 1 ]; then
-            die "Остановлено ДО прошивки: не удалось скачать установленные версии userspace-пакетов (используйте --allow-missing-download или --allow-newer-fallback)."
+            die "Остановлено ДО прошивки: не удалось скачать/проверить установленные версии userspace-пакетов (используйте --allow-missing-download или --allow-newer-fallback)."
         fi
     fi
+
+    # Финальная сверка сформированного локального манифеста packages.sha256
+    if ! verify_staged_apks_manifest "${PKG_DIR}" "${PKG_SHA256_MANIFEST}"; then
+        die "Нарушена целостность локального манифеста подготовленных APK (${PKG_SHA256_MANIFEST})! Прошивка отменена."
+    fi
+}
+
+# Полная проверка итогового архива sysupgrade ДО прошивки:
+#   1. Создание реального тестового архива sysupgrade --create-backup
+#   2. Проверка свободного места в RAM и Flash для переноса архива
+#   3. Тестовая распаковка tar -xzf
+#   4. Проверка наличия скрипта, init.d, rc.d, uci-defaults, симлинка /usr/sbin и status.env
+#   5. Проверка наличия всех конфигов /etc/config/* и их контрольных сумм SHA-256
+#   6. Проверка наличия КАЖДОГО подготовленного .apk и совпадения его SHA-256 с packages.sha256
+verify_sysupgrade_archive_before_flash() {
+    log_info "Выполняем полную проверку резервного архива sysupgrade (создание + тестовая распаковка + SHA-256)..."
+
+    _test_arch="${TMP_DIR}/sysupgrade-verify-${RUN_ID}.tar.gz"
+    _unpack_dir="${TMP_DIR}/sysupgrade-verify-unpack-${RUN_ID}"
+    rm -rf "${_test_arch}" "${_unpack_dir}"
+
+    if ! sysupgrade --create-backup "${_test_arch}" || [ ! -s "${_test_arch}" ]; then
+        rm -rf "${_test_arch}" "${_unpack_dir}"
+        log_err "Не удалось создать тестовый архив sysupgrade --create-backup (${_test_arch})!"
+        return 1
+    fi
+
+    # Проверка доступного места для переноса архива (RAM и Flash)
+    _arch_kb="$(du -k "${_test_arch}" | awk '{ print $1 }')"
+    _tmp_free="$(get_free_kb "${TMP_DIR}")"
+    _flash_mnt="$(get_flash_mount)"
+    _flash_free="$(get_free_kb "${_flash_mnt}")"
+    _need_tmp_kb=$((_arch_kb * 3 + 2048))
+    _need_flash_kb=$((_arch_kb + MIN_FREE_FLASH_KB))
+    log_info "Размер итогового архива sysupgrade: ${_arch_kb} KiB (свободно ${TMP_DIR}: ${_tmp_free:-?} KiB, ${_flash_mnt}: ${_flash_free:-?} KiB)."
+
+    if [ -n "${_tmp_free}" ] && [ "${_tmp_free}" -lt "${_need_tmp_kb}" ]; then
+        rm -rf "${_test_arch}" "${_unpack_dir}"
+        log_err "Недостаточно места в ${TMP_DIR} для переноса и распаковки архива sysupgrade: свободно ${_tmp_free} KiB, нужно минимум ${_need_tmp_kb} KiB!"
+        return 1
+    fi
+    if [ -n "${_flash_free}" ] && [ "${_flash_free}" -lt "${_need_flash_kb}" ]; then
+        rm -rf "${_test_arch}" "${_unpack_dir}"
+        log_err "Недостаточно места во флеш-памяти ${_flash_mnt} для восстановления архива после прошивки: свободно ${_flash_free} KiB, нужно минимум ${_need_flash_kb} KiB!"
+        return 1
+    fi
+
+    # Тестовая распаковка
+    mkdir -p "${_unpack_dir}"
+    if ! tar -xzf "${_test_arch}" -C "${_unpack_dir}" 2>/dev/null; then
+        rm -rf "${_test_arch}" "${_unpack_dir}"
+        log_err "Ошибка тестовой распаковки архива sysupgrade (tar -xzf)!"
+        return 1
+    fi
+
+    _err_cnt=0
+
+    # Проверка ключевых файлов восстановления, автозапуска и симлинка команды
+    for _req_file in \
+        "${STATE_FILE}" \
+        "${SCRIPT_INSTALLED}" \
+        "${INIT_SCRIPT}" \
+        "${UCI_DEFAULTS_HOOK}" \
+        "${SNAP_DIR}/board_before.json" \
+        "${SNAP_DIR}/uci_before.txt" \
+        "${SNAP_DIR}/packages_world_before.txt"; do
+        _rel="$(printf '%s' "${_req_file}" | sed 's|^/||')"
+        if [ ! -f "${_unpack_dir}/${_rel}" ]; then
+            log_err "В архиве sysupgrade отсутствует обязательный файл: ${_req_file}"
+            _err_cnt=$((_err_cnt + 1))
+        fi
+    done
+
+    for _req_link in "${RC_LINK}" "${BIN_LINK}"; do
+        _rel="$(printf '%s' "${_req_link}" | sed 's|^/||')"
+        if [ ! -e "${_unpack_dir}/${_rel}" ] && [ ! -L "${_unpack_dir}/${_rel}" ]; then
+            log_err "В архиве sysupgrade отсутствует обязательный симлинк/файл: ${_req_link}"
+            _err_cnt=$((_err_cnt + 1))
+        fi
+    done
+
+    # Проверяем, что status.env внутри архива содержит стадию POST_FLASH_INSTALL
+    _state_rel="$(printf '%s' "${STATE_FILE}" | sed 's|^/||')"
+    if [ -f "${_unpack_dir}/${_state_rel}" ] && ! grep -q "STAGE='POST_FLASH_INSTALL'" "${_unpack_dir}/${_state_rel}"; then
+        log_err "Файл ${STATE_FILE} внутри архива sysupgrade не содержит STAGE='POST_FLASH_INSTALL'!"
+        _err_cnt=$((_err_cnt + 1))
+    fi
+
+    # Проверка всех конфигурационных файлов /etc/config/* и их контрольных сумм SHA-256
+    if [ -s "${SNAP_DIR}/config_list_before.txt" ]; then
+        _cfg_dir_rel="$(printf '%s/config' "${ETC_DIR}" | sed 's|^/||')"
+        while IFS= read -r _cfg; do
+            [ -n "${_cfg}" ] || continue
+            _unpacked_cfg="${_unpack_dir}/${_cfg_dir_rel}/${_cfg}"
+            if [ ! -f "${_unpacked_cfg}" ]; then
+                log_err "В архиве sysupgrade отсутствует конфиг: ${ETC_DIR}/config/${_cfg}"
+                _err_cnt=$((_err_cnt + 1))
+            fi
+        done < "${SNAP_DIR}/config_list_before.txt"
+    fi
+    if [ -s "${SNAP_DIR}/config_hashes_before.txt" ]; then
+        _cfg_dir_rel="$(printf '%s/config' "${ETC_DIR}" | sed 's|^/||')"
+        while IFS= read -r _cline; do
+            [ -n "${_cline}" ] || continue
+            _exp_csha="$(printf '%s\n' "${_cline}" | awk '{ print tolower($1) }')"
+            _cname="$(printf '%s\n' "${_cline}" | awk '{ print $2 }')"
+            [ -n "${_cname}" ] || continue
+            _unpacked_cfg="${_unpack_dir}/${_cfg_dir_rel}/${_cname}"
+            if [ -f "${_unpacked_cfg}" ]; then
+                _got_csha="$(calc_sha256 "${_unpacked_cfg}")"
+                if [ "${_got_csha}" != "${_exp_csha}" ]; then
+                    log_err "Контрольная сумма конфига ${ETC_DIR}/config/${_cname} в архиве не совпадает (${_got_csha} != ${_exp_csha})!"
+                    _err_cnt=$((_err_cnt + 1))
+                fi
+            fi
+        done < "${SNAP_DIR}/config_hashes_before.txt"
+    fi
+
+    # Проверка наличия КАЖДОГО .apk и контрольных сумм по packages.sha256 внутри распакованного архива
+    if [ -s "${PKG_SHA256_MANIFEST}" ]; then
+        _mf_rel="$(printf '%s' "${PKG_SHA256_MANIFEST}" | sed 's|^/||')"
+        _pkg_dir_rel="$(printf '%s' "${PKG_DIR}" | sed 's|^/||')"
+        if [ ! -s "${_unpack_dir}/${_mf_rel}" ]; then
+            log_err "В архиве sysupgrade отсутствует манифест контрольных сумм APK: ${PKG_SHA256_MANIFEST}"
+            _err_cnt=$((_err_cnt + 1))
+        elif ! verify_staged_apks_manifest "${_unpack_dir}/${_pkg_dir_rel}" "${_unpack_dir}/${_mf_rel}"; then
+            log_err "Проверка APK и контрольных сумм SHA-256 внутри распакованного архива sysupgrade не пройдена!"
+            _err_cnt=$((_err_cnt + 1))
+        fi
+    fi
+
+    rm -rf "${_test_arch}" "${_unpack_dir}"
+
+    if [ "${_err_cnt}" -gt 0 ]; then
+        log_err "Верификация итогового архива sysupgrade выявила ${_err_cnt} критических ошибок!"
+        return 1
+    fi
+
+    log_ok "Итоговый архив sysupgrade успешно создан, распакован и проверен (скрипты, автозапуск, симлинк, конфиги, APK и SHA-256)."
+    return 0
 }
 
 step_flash_firmware() {
@@ -2013,6 +2696,7 @@ step_flash_firmware() {
         log_info "  Бэкап:         ${BACKUP_FILE}"
         log_info "  Образ:         ${IMAGE_PATH}"
         log_info "  Пакеты (.apk): ${PKG_DIR}"
+        log_info "  Манифест SHA:  ${PKG_SHA256_MANIFEST}"
         log_info "  Снимки:        ${SNAP_DIR}"
         return 0
     fi
@@ -2032,26 +2716,38 @@ step_flash_firmware() {
         esac
     fi
 
-    # Гарантируем, что сам скрипт скопирован в постоянную папку BASE_DIR
+    # Гарантируем, что сам скрипт скопирован в постоянную папку BASE_DIR и симлинк BIN_LINK существует
     if [ ! -f "${SCRIPT_INSTALLED}" ] || [ "$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")" != "${SCRIPT_INSTALLED}" ]; then
         cp "$0" "${SCRIPT_INSTALLED}" 2>/dev/null || true
         chmod 755 "${SCRIPT_INSTALLED}" 2>/dev/null || true
+    fi
+    if [ ! -e "${BIN_LINK}" ] && [ ! -L "${BIN_LINK}" ]; then
+        mkdir -p "$(dirname "${BIN_LINK}")"
+        ln -sf "${SCRIPT_INSTALLED}" "${BIN_LINK}"
     fi
 
     # Настраиваем автопродолжение после перезагрузки и сохранение в sysupgrade
     enable_auto_resume
     register_sysupgrade_paths
 
-    # Проверяем, что sysupgrade действительно сохранит наш каталог
+    # Проверяем, что sysupgrade действительно сохранит наш каталог и симлинк
     if ! sysupgrade -l 2>/dev/null | grep -q "${BASE_DIR}"; then
+        disable_auto_resume
         die "Критическая ошибка: ${BASE_DIR} не попал в список сохранения sysupgrade -l!"
     fi
-    log_ok "Пути автопродолжения и пакеты зарегистрированы в ${SYSUPGRADE_CONF} и проверены через sysupgrade -l."
 
-    # Сохраняем состояние для Стадии 2
+    # Сохраняем состояние для Стадии 2 ДО тестового создания архива, чтобы status.env в архиве был актуальным
     STAGE="POST_FLASH_INSTALL"
     STAGE_ATTEMPTS=0
     save_state
+
+    # Полная проверка итогового архива sysupgrade (создание, тестовая распаковка, APK, SHA-256, конфиги, автозапуск, место)
+    if ! verify_sysupgrade_archive_before_flash; then
+        STAGE="PRE_FLASH_VERIFY_FAILED"
+        save_state
+        disable_auto_resume
+        die "Прошивка ОСТАНОВЛЕНА: не пройдена проверка итогового резервного архива sysupgrade!"
+    fi
 
     log_warn "Запускаем прошивку образа ${IMAGE_PATH} через owut install..."
     log_warn "SSH-соединение сейчас оборвётся. После перезагрузок проверьте отчёт: openwrt-upgrader report"
@@ -2103,7 +2799,7 @@ wait_for_wan() {
 }
 
 stage_post_flash_install() {
-    log_step "Стадия 2 (после прошивки): Установка заранее подготовленных пакетов"
+    log_step "Стадия 2 (после прошивки): Проверка загруженной системы и установка пакетов"
 
     STAGE_ATTEMPTS=$((STAGE_ATTEMPTS + 1))
     if [ "${STAGE_ATTEMPTS}" -gt "${MAX_STAGE_ATTEMPTS}" ]; then
@@ -2122,9 +2818,53 @@ stage_post_flash_install() {
     _cur_ver="$(json_board_field "${_cur_board}" "version")"
     _cur_rev="$(json_board_field "${_cur_board}" "revision")"
     _cur_kern="$(json_board_field "${_cur_board}" "kernel")"
+    _cur_board_name="$(json_board_field "${_cur_board}" "board_name")"
+    _cur_kpkg="$(apk list --installed --manifest kernel 2>/dev/null | awk '$1 == "kernel" { print $2; exit }')"
     rm -f "${_cur_board}"
 
-    log_info "Загружена система: OpenWrt ${_cur_ver:-?} (${_cur_rev:-?}), kernel ${_cur_kern:-?}"
+    log_info "Загружена система: OpenWrt ${_cur_ver:-?} (${_cur_rev:-?}), kernel=${_cur_kern:-?}, kpkg=${_cur_kpkg:-?}, board=${_cur_board_name:-?}"
+    log_info "Ожидалась система: OpenWrt ${EXPECTED_VERSION:-?} (${EXPECTED_REVISION:-?}), kernel=${EXPECTED_KERNEL:-?}, kpkg=${TARGET_KERNEL_PKG_VER:-?}, board=${EXPECTED_BOARD_NAME:-?}"
+
+    # Обязательная проверка соответствия загруженной прошивки ДО установки каких-либо APK!
+    _sys_mismatch=0
+    if [ -z "${EXPECTED_VERSION}" ] || [ "${_cur_ver}" != "${EXPECTED_VERSION}" ]; then
+        log_err "НЕСОВПАДЕНИЕ EXPECTED_VERSION: ожидалось '${EXPECTED_VERSION:-пусто}', загружено '${_cur_ver:-пусто}'!"
+        _sys_mismatch=1
+    fi
+    if [ -n "${EXPECTED_REVISION}" ] && [ "${_cur_rev}" != "${EXPECTED_REVISION}" ]; then
+        log_err "НЕСОВПАДЕНИЕ EXPECTED_REVISION: ожидалось '${EXPECTED_REVISION}', загружено '${_cur_rev:-пусто}'!"
+        _sys_mismatch=1
+    fi
+    if [ -z "${EXPECTED_KERNEL}" ] || [ "${_cur_kern}" != "${EXPECTED_KERNEL}" ]; then
+        log_err "НЕСОВПАДЕНИЕ EXPECTED_KERNEL: ожидалось '${EXPECTED_KERNEL:-пусто}', загружено '${_cur_kern:-пусто}'!"
+        _sys_mismatch=1
+    fi
+    if [ -n "${TARGET_KERNEL_PKG_VER}" ] && [ "${_cur_kpkg}" != "${TARGET_KERNEL_PKG_VER}" ]; then
+        log_err "НЕСОВПАДЕНИЕ TARGET_KERNEL_PKG_VER: ожидалось '${TARGET_KERNEL_PKG_VER}', загружено '${_cur_kpkg:-пусто}'!"
+        _sys_mismatch=1
+    fi
+    if [ -n "${EXPECTED_BOARD_NAME}" ] && [ "${_cur_board_name}" != "${EXPECTED_BOARD_NAME}" ]; then
+        log_err "НЕСОВПАДЕНИЕ board_name: ожидалось '${EXPECTED_BOARD_NAME}', загружено '${_cur_board_name:-пусто}'!"
+        _sys_mismatch=1
+    fi
+
+    if [ "${_sys_mismatch}" -ne 0 ]; then
+        STAGE="POST_FLASH_MISMATCH"
+        save_state
+        disable_auto_resume
+        log_err "КРИТИЧЕСКАЯ ОШИБКА: роутер загрузился не с целевой прошивкой! Установка подготовленных APK ЗАБЛОКИРОВАНА, автопродолжение отключено."
+        return 1
+    fi
+    log_ok "Проверка целевой системы после прошивки пройдена успешно (версия, ревизия, ядро, ABI и board_name совпали)."
+
+    # Повторная проверка контрольных сумм SHA-256 всех подготовленных APK после перезагрузки!
+    if ! verify_staged_apks_manifest "${PKG_DIR}" "${PKG_SHA256_MANIFEST}"; then
+        STAGE="APK_CHECKSUM_FAILED"
+        save_state
+        disable_auto_resume
+        log_err "КРИТИЧЕСКАЯ ОШИБКА: не пройдена повторная проверка SHA-256 подготовленных APK после перезагрузки! Установка ЗАБЛОКИРОВАНА."
+        return 1
+    fi
 
     _install_report="${STATE_DIR}/pkg_install_report.txt"
     : > "${_install_report}"
@@ -2141,7 +2881,7 @@ stage_post_flash_install() {
     done
 
     if [ "${_has_apks}" -eq 1 ]; then
-        log_info "Найдены подготовленные .apk пакеты в ${PKG_DIR}. Пробуем автономную пакетную установку (--no-network)..."
+        log_info "Найдены проверенные .apk пакеты в ${PKG_DIR}. Пробуем автономную пакетную установку (--no-network)..."
         _apk_log="${LOG_DIR}/apk-install-${RUN_ID}.log"
 
         if apk add --no-network --allow-untrusted "${PKG_DIR}"/*.apk > "${_apk_log}" 2>&1; then
@@ -2215,6 +2955,25 @@ stage_post_flash_install() {
         fi
     fi
 
+    # Фактическая проверка наличия ВСЕХ ожидаемых пакетов в системе через apk info -e
+    _expected_pkgs_tmp="${TMP_DIR}/expected-post-install-$$.list"
+    {
+        [ -f "${STATE_DIR}/deferred_with_deps.list" ] && cat "${STATE_DIR}/deferred_with_deps.list"
+        [ -f "${STATE_DIR}/deferred_packages.list" ] && cat "${STATE_DIR}/deferred_packages.list"
+    } | sed '/^[[:space:]]*$/d' | sort -u > "${_expected_pkgs_tmp}"
+
+    if [ -s "${_expected_pkgs_tmp}" ]; then
+        while IFS= read -r _epkg; do
+            [ -n "${_epkg}" ] || continue
+            if ! apk info -e "${_epkg}" >/dev/null 2>&1; then
+                log_err "Ожидаемый пакет НЕ установлен в системе после установки APK: ${_epkg}"
+                printf 'MISSING: %s\n' "${_epkg}" >> "${_install_report}"
+                FAILED_EXTRA_COUNT=$((FAILED_EXTRA_COUNT + 1))
+            fi
+        done < "${_expected_pkgs_tmp}"
+    fi
+    rm -f "${_expected_pkgs_tmp}"
+
     # Восстанавливаем автозапуск сервисов, которые были включены до обновления
     if [ -f "${SNAP_DIR}/services_enabled_before.txt" ]; then
         _cur_enabled=""
@@ -2236,6 +2995,15 @@ stage_post_flash_install() {
                 fi
             fi
         done < "${SNAP_DIR}/services_enabled_before.txt"
+    fi
+
+    # ЗАПРЕЩАЕМ вторую перезагрузку при наличии ЛЮБОЙ ошибки установки пакетов!
+    if [ "${FAILED_EXTRA_COUNT}" -gt 0 ]; then
+        STAGE="PACKAGE_INSTALL_FAILED"
+        save_state
+        disable_auto_resume
+        log_err "Обнаружены ошибки установки пакетов (установлено: ${INSTALLED_EXTRA_COUNT}, ошибок/отсутствует: ${FAILED_EXTRA_COUNT}). Вторая перезагрузка ОТМЕНЕНА, автопродолжение отключено."
+        return 1
     fi
 
     # Переход к Стадии 3
@@ -2686,9 +3454,9 @@ stage_post_install_audit() {
 
     run_full_audit
 
-    # Очищаем скачанные .apk файлы после успешной установки, чтобы не занимать флеш
+    # Очищаем скачанные .apk файлы и манифест после успешной установки, чтобы не занимать флеш
     if [ "${CLEANUP_STAGED_PKGS}" -eq 1 ] && [ "${FAILED_EXTRA_COUNT:-0}" -eq 0 ]; then
-        rm -f "${PKG_DIR}"/*.apk 2>/dev/null || true
+        rm -f "${PKG_DIR}"/*.apk "${PKG_SHA256_MANIFEST}" 2>/dev/null || true
         log_info "Временные .apk пакеты в ${PKG_DIR} очищены для освобождения флеш-памяти."
     else
         log_info "Скачанные .apk пакеты оставлены в ${PKG_DIR} (CLEANUP_STAGED_PKGS=${CLEANUP_STAGED_PKGS}, ошибок установки=${FAILED_EXTRA_COUNT:-0})."
@@ -2729,14 +3497,17 @@ cmd_install() {
 # Раскомментируйте нужные параметры:
 
 # TARGET_VERSION="25.12"
+# OWUT_REPOSITORIES_MODE="disable" # disable | append | replace (disable избегает ASU HTTP 400 при сторонних фидах)
 # DEFER_PKGS_EXTRA=""
 # ADD_PKGS=""
 # REMOVE_PKGS=""
 # IGNORED_DEFAULTS=""
 # IGNORED_CHANGES=""
-# GITHUB_TOKEN=""             # Опционально: токен GitHub для обхода лимита 60 req/h
-# ALLOW_NEWER_FALLBACK=0      # 1 = разрешить скачать более новую версию, если точная не найдена
+# GITHUB_TOKEN=""                  # Опционально: токен GitHub для обхода лимита 60 req/h
+# ALLOW_NEWER_FALLBACK=0           # 1 = разрешить скачать более новую версию, если точная не найдена
 # ALLOW_UNTRUSTED_FEEDS=0
+# ALLOW_UNVERIFIED_SHA256=0        # 0 = запрещать установку APK без подтверждённого SHA-256 (рекомендуется)
+# ALLOW_BRANCH_CHANGE=0            # 0 = строгая привязка к ветке 25.12.x
 # CLEANUP_STAGED_PKGS=1
 # ALWAYS_SECOND_REBOOT=0
 # MAX_BACKUPS=1
@@ -2798,6 +3569,7 @@ EOF
 cmd_check() {
     ensure_dirs
     acquire_lock
+    reset_run_state
     preflight_checks
     RUN_ID="check-$(file_ts)"
     step_check_packages_and_plan
@@ -2810,12 +3582,14 @@ cmd_check() {
 cmd_start() {
     ensure_dirs
     acquire_lock
-    load_state
 
-    if [ "${STAGE}" = "POST_FLASH_INSTALL" ] || [ "${STAGE}" = "POST_INSTALL_AUDIT" ]; then
-        die "Обнаружено незавершённое обновление в стадии '${STAGE}'. Выполните 'openwrt-upgrader status', 'resume' или 'reset'."
+    # Проверяем стадию предыдущего запуска БЕЗ загрузки старого status.env поверх CLI-аргументов!
+    _prev_stage="$(read_saved_stage)"
+    if [ "${_prev_stage}" = "POST_FLASH_INSTALL" ] || [ "${_prev_stage}" = "POST_INSTALL_AUDIT" ]; then
+        die "Обнаружено незавершённое обновление в стадии '${_prev_stage}'. Выполните 'openwrt-upgrader status', 'resume' или 'reset'."
     fi
 
+    reset_run_state
     RUN_ID="$(file_ts)"
     preflight_checks
     step_check_packages_and_plan
@@ -2833,12 +3607,13 @@ cmd_resume() {
     acquire_lock
     load_state
 
+    _rc=0
     case "${STAGE}" in
         POST_FLASH_INSTALL)
-            stage_post_flash_install
+            stage_post_flash_install || _rc=$?
             ;;
         POST_INSTALL_AUDIT)
-            stage_post_install_audit
+            stage_post_install_audit || _rc=$?
             ;;
         IDLE|COMPLETED|COMPLETED_WITH_ERRORS)
             log_info "Автопродолжение не требуется (текущая стадия: ${STAGE})."
@@ -2846,10 +3621,12 @@ cmd_resume() {
             ;;
         *)
             log_warn "Неожиданная стадия '${STAGE}'. Для сброса выполните: openwrt-upgrader reset"
+            _rc=1
             ;;
     esac
 
     release_lock
+    return "${_rc}"
 }
 
 cmd_audit() {
@@ -2866,8 +3643,10 @@ cmd_status() {
     printf '=== Статус openwrt-upgrader (v%s) ===\n' "${VERSION}"
     printf 'Стадия:                 %s (попыток: %s)\n' "${STAGE}" "${STAGE_ATTEMPTS}"
     printf 'Последнее обновление:   %s\n' "${UPDATED_AT:-нет}"
+    printf 'Устройство (board):     %s\n' "${EXPECTED_BOARD_NAME:-нет}"
     printf 'Исходная версия:        %s (%s)\n' "${FROM_VERSION:-нет}" "${FROM_REVISION:-?}"
     printf 'Целевая версия:         %s (%s)\n' "${EXPECTED_VERSION:-нет}" "${EXPECTED_REVISION:-?}"
+    printf 'Целевое ядро (ABI):     %s (%s)\n' "${EXPECTED_KERNEL:-нет}" "${TARGET_KERNEL_PKG_VER:-?}"
     printf 'Бэкап:                  %s\n' "${BACKUP_FILE:-нет}"
     printf 'Установлено доп. .apk:  %s (ошибок: %s)\n' "${INSTALLED_EXTRA_COUNT:-0}" "${FAILED_EXTRA_COUNT:-0}"
     printf 'Последний отчёт аудита: %s\n' "${LAST_REPORT_FILE:-нет}"
@@ -2890,6 +3669,7 @@ cmd_report() {
 cmd_reset() {
     ensure_dirs
     disable_auto_resume
+    reset_run_state
     STAGE="IDLE"
     STAGE_ATTEMPTS=0
     save_state
@@ -2916,7 +3696,8 @@ openwrt-upgrader.sh v${VERSION} — Автоматическое обновле�
   install     Установить скрипт в ${BASE_DIR}, создать ${BIN_LINK}, sources.conf и init-сервис
   check       Проверить обновление, пакеты вне ASU и готовность модулей ядра под целевую версию
   start       Запустить полный цикл обновления (проверка kmod -> бэкап -> сборка ->
-              скачивание .apk -> прошивка -> установка .apk -> перезагрузка -> аудит)
+              скачивание .apk -> проверка архива -> прошивка -> проверка системы и SHA-256 ->
+              установка .apk -> перезагрузка -> аудит)
   resume      Продолжить незавершённую стадию (вызывается автоматически после перезагрузки)
   audit       Запустить аудит работоспособности и переноса настроек вручную
   status      Показать текущую стадию и параметры последнего обновления
@@ -2925,25 +3706,28 @@ openwrt-upgrader.sh v${VERSION} — Автоматическое обновле�
   uninstall   Удалить init-скрипт, симлинк и записи из sysupgrade.conf
 
 Опции (для check / start):
-  -V, --version-to <ver>       Целевая версия/ветка OpenWrt (например: 25.12.7 или 25.12)
-      --dry-run                Выполнить всё ДО прошивки (бэкап, сборка, скачивание .apk) и остановиться
-      --force                  Передать --force в owut (при downgrade или пересборке той же версии)
-      --defer-pkg <a,b>        Дополнительно исключить пакеты из образа и доустановить их после прошивки
-      --add-pkg <a,b>          Добавить новые пакеты в сборку owut
-      --remove-pkg <a,b>       Окончательно удалить пакеты (НЕ доустанавливать после прошивки)
-      --ignored-defaults <a,b> Передать --ignored-defaults в owut
-      --ignored-changes <a,b>  Передать --ignored-changes в owut
-      --rootfs-size <MB>       Размер rootfs в МБ (для x86/ARM SBC)
-      --allow-newer-fallback   Разрешить скачать актуальную версию из фида для не-ядерных пакетов,
-                               если точная установленная версия больше недоступна
-      --allow-missing-download Не прерывать обновление при ошибке скачивания userspace-пакета
-                               (модули ядра kmod-* при этом ВСЁ РАВНО блокируют апгрейд!)
-      --force-missing-kmod     ОПАСНО: принудительно продолжить апгрейд даже без готового kmod-*
-      --allow-untrusted-feeds  Разрешить apk fetch --allow-untrusted для неподписанных сторонних фидов
-      --keep-packages          Не удалять скачанные .apk из ${PKG_DIR} после успешного аудита
-      --always-second-reboot   Делать 2-ю перезагрузку даже если дополнительных пакетов было 0
-  -y, --yes                    Не спрашивать подтверждение перед прошивкой
-  -h, --help                   Показать эту справку
+  -V, --version-to <ver>          Целевая версия/ветка OpenWrt 25.12.x (например: 25.12.7 или 25.12)
+      --repositories-mode <mode>  Режим сторонних репозиториев для owut: disable (по умолчанию), append, replace
+      --dry-run                   Выполнить всё ДО прошивки (бэкап, сборка, скачивание .apk) и остановиться
+      --force                     Передать --force в owut (при downgrade или пересборке той же версии)
+      --defer-pkg <a,b>           Дополнительно исключить пакеты из образа и доустановить их после прошивки
+      --add-pkg <a,b>             Добавить новые пакеты в сборку owut
+      --remove-pkg <a,b>          Окончательно удалить пакеты (НЕ доустанавливать после прошивки)
+      --ignored-defaults <a,b>    Передать --ignored-defaults в owut
+      --ignored-changes <a,b>     Передать --ignored-changes в owut
+      --rootfs-size <MB>          Размер rootfs в МБ (для x86/ARM SBC)
+      --allow-newer-fallback      Разрешить скачать актуальную версию из фида для не-ядерных пакетов,
+                                  если точная установленная версия больше недоступна
+      --allow-missing-download    Не прерывать обновление при ошибке скачивания userspace-пакета
+                                  (модули ядра kmod-* при этом ВСЁ РАВНО блокируют апгрейд!)
+      --force-missing-kmod        ОПАСНО: принудительно продолжить апгрейд даже без готового kmod-*
+      --allow-untrusted-feeds     Разрешить apk fetch --allow-untrusted для неподписанных сторонних фидов
+      --allow-unverified-sha256   ОПАСНО: разрешить сторонние .apk без источника SHA-256 (digest/SHA256SUMS)
+      --allow-branch-change       ОПАСНО: разрешить переход за пределы ветки OpenWrt 25.12.x
+      --keep-packages             Не удалять скачанные .apk из ${PKG_DIR} после успешного аудита
+      --always-second-reboot      Делать 2-ю перезагрузку даже если дополнительных пакетов было 0
+  -y, --yes                       Не спрашивать подтверждение перед прошивкой
+  -h, --help                      Показать эту справку
 EOF
 }
 
@@ -2963,6 +3747,14 @@ while [ $# -gt 0 ]; do
         -V|--version-to)
             [ $# -ge 2 ] || die "Опция $1 требует аргумент."
             TARGET_VERSION="$2"
+            shift 2
+            ;;
+        --repositories-mode)
+            [ $# -ge 2 ] || die "Опция $1 требует аргумент (disable|append|replace)."
+            case "$2" in
+                disable|append|replace) OWUT_REPOSITORIES_MODE="$2" ;;
+                *) die "Недопустимое значение --repositories-mode: '$2' (допустимо: disable, append, replace)." ;;
+            esac
             shift 2
             ;;
         --dry-run)
@@ -3017,6 +3809,14 @@ while [ $# -gt 0 ]; do
             ;;
         --allow-untrusted-feeds)
             ALLOW_UNTRUSTED_FEEDS=1
+            shift
+            ;;
+        --allow-unverified-sha256)
+            ALLOW_UNVERIFIED_SHA256=1
+            shift
+            ;;
+        --allow-branch-change)
+            ALLOW_BRANCH_CHANGE=1
             shift
             ;;
         --keep-packages)
