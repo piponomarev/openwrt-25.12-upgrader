@@ -25,7 +25,7 @@
 #    11. Очистка временного кэша .apk и отключение init-хука автопродолжения
 # ==============================================================================
 
-VERSION="1.1.2"
+VERSION="1.1.3"
 
 # Базовые пути (переопределяются переменными окружения для тестирования)
 BASE_DIR="${UPGRADER_BASE_DIR:-/etc/openwrt-upgrader}"
@@ -412,15 +412,16 @@ get_device_target() {
     printf '%s\n' "${_t}"
 }
 
-# Точная установленная версия пакета на роутере (до обновления)
+# Точная установленная версия пакета на роутере (всегда читаем сначала актуальную БД apk,
+# чтобы снимок предыдущего запуска не перекрывал текущее состояние системы)
 get_installed_pkg_version() {
     _pkg="$1"
     _ver=""
-    if [ -f "${SNAP_DIR}/packages_manifest_before.txt" ]; then
-        _ver="$(awk -v p="${_pkg}" '$1 == p { print $2; exit }' "${SNAP_DIR}/packages_manifest_before.txt")"
-    fi
-    if [ -z "${_ver}" ] && command -v apk >/dev/null 2>&1; then
+    if command -v apk >/dev/null 2>&1; then
         _ver="$(apk list --installed --manifest "${_pkg}" 2>/dev/null | awk -v p="${_pkg}" '$1 == p { print $2; exit }')"
+    fi
+    if [ -z "${_ver}" ] && [ -f "${SNAP_DIR}/packages_manifest_before.txt" ]; then
+        _ver="$(awk -v p="${_pkg}" '$1 == p { print $2; exit }' "${SNAP_DIR}/packages_manifest_before.txt")"
     fi
     printf '%s\n' "${_ver}"
 }
@@ -456,6 +457,7 @@ apk_file_meta() {
         case "${_field}" in
             name)
                 printf '%s\n' "${_dump}" | awk '
+                    /^[[:space:]]*paths:/ { exit }
                     /^[[:space:]]*name:[[:space:]]*/ {
                         v = $2; gsub(/["'\'']/, "", v); print v; exit
                     }
@@ -463,6 +465,7 @@ apk_file_meta() {
                 ;;
             version)
                 printf '%s\n' "${_dump}" | awk '
+                    /^[[:space:]]*paths:/ { exit }
                     /^[[:space:]]*version:[[:space:]]*/ {
                         v = $2; gsub(/["'\'']/, "", v); print v; exit
                     }
@@ -470,6 +473,7 @@ apk_file_meta() {
                 ;;
             arch)
                 printf '%s\n' "${_dump}" | awk '
+                    /^[[:space:]]*paths:/ { exit }
                     /^[[:space:]]*arch:[[:space:]]*/ {
                         v = $2; gsub(/["'\'']/, "", v); print v; exit
                     }
@@ -477,6 +481,7 @@ apk_file_meta() {
                 ;;
             kernel_dep)
                 printf '%s\n' "${_dump}" | awk '
+                    /^[[:space:]]*paths:/ { exit }
                     /kernel=/ {
                         if (match($0, /kernel=[^[:space:]",'\''}\]]+/)) {
                             print substr($0, RSTART + 7, RLENGTH - 7)
@@ -994,6 +999,49 @@ github_extract_repo_from_webpage() {
     '
 }
 
+# Извлечение GitHub owner/repo из сторонних фидов (/etc/apk/repositories.d/*.list),
+# например https://<owner>.github.io/<repo>/... -> <owner>/<repo>
+github_extract_repos_from_feeds() {
+    {
+        if [ -d "${ETC_DIR}/apk/repositories.d" ]; then
+            for _rfile in "${ETC_DIR}/apk/repositories.d"/*.list; do
+                [ -f "${_rfile}" ] || continue
+                case "$(basename "${_rfile}")" in
+                    distfeeds.list) continue ;;
+                esac
+                cat "${_rfile}"
+            done
+        fi
+        [ -f "${ETC_DIR}/apk/repositories" ] && cat "${ETC_DIR}/apk/repositories"
+    } 2>/dev/null | awk '
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+        {
+            u = $NF
+            # https://<owner>.github.io/<repo>/...
+            if (match(u, /https?:\/\/[A-Za-z0-9_.-]+\.github\.io\/[A-Za-z0-9_.-]+/)) {
+                s = substr(u, RSTART, RLENGTH)
+                sub(/^https?:\/\//, "", s)
+                sub(/\.github\.io\//, "/", s)
+                print s
+                next
+            }
+            # https://raw.githubusercontent.com/<owner>/<repo>/...
+            if (match(u, /raw\.githubusercontent\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/)) {
+                s = substr(u, RSTART + 26, RLENGTH - 26)
+                print s
+                next
+            }
+            # https://github.com/<owner>/<repo>/...
+            if (match(u, /github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/)) {
+                s = substr(u, RSTART + 11, RLENGTH - 11)
+                sub(/\.git$/, "", s)
+                print s
+                next
+            }
+        }
+    ' | awk '!seen[tolower($0)]++'
+}
+
 # Поиск URL .apk ассета в GitHub Releases API (режим: "kernel" или "exact_version")
 # Возвращает: "<asset_name>\t<download_url>\t<digest>\t<sha256sums_url>"
 github_find_asset() {
@@ -1003,11 +1051,28 @@ github_find_asset() {
     _inst_ver="$4"
     _asset_re="${5:-}"
 
-    _slug="$(printf '%s' "${_repo}" | tr '/.' '__')"
+    _slug="$(printf '%s' "${_repo}" | tr 'A-Z/.' 'a-z__')"
     _cache="${TMP_DIR}/gh-releases-${_slug}.json"
 
+    # В режиме kernel сначала пробуем точечный запрос /releases/tags/v<EXPECTED_VERSION>
+    # (экономит десятки МБ трафика и RAM роутера на крупных репозиториях вроде awg-openwrt)
+    if [ "${_mode}" = "kernel" ] && [ -n "${EXPECTED_VERSION}" ] && [ ! -s "${_cache}" ]; then
+        _tag_cache="${TMP_DIR}/gh-releases-tag-${_slug}-${EXPECTED_VERSION}.json"
+        if [ -s "${_tag_cache}" ]; then
+            _cache="${_tag_cache}"
+        else
+            _tag_url="${GITHUB_API_URL}/repos/${_repo}/releases/tags/v${EXPECTED_VERSION}"
+            log_info "Проверяем GitHub Release тег v${EXPECTED_VERSION}: ${_repo}..." >&2
+            if http_get_file "${_tag_url}" "${_tag_cache}" 1 && [ -s "${_tag_cache}" ]; then
+                _cache="${_tag_cache}"
+            else
+                rm -f "${_tag_cache}"
+            fi
+        fi
+    fi
+
     if [ ! -s "${_cache}" ]; then
-        _api_url="${GITHUB_API_URL}/repos/${_repo}/releases?per_page=30"
+        _api_url="${GITHUB_API_URL}/repos/${_repo}/releases?per_page=10"
         log_info "Проверяем GitHub Releases: ${_repo}..." >&2
         if ! http_get_file "${_api_url}" "${_cache}" 1; then
             log_warn "Не удалось запросить GitHub API для ${_repo} (${_api_url})." >&2
@@ -1032,6 +1097,7 @@ github_find_asset() {
         ucode -e '
             import { readfile } from "fs";
             let rels = json(readfile(getenv("UFILE")) || "[]");
+            if (type(rels) == "object") rels = [ rels ];
             if (type(rels) != "array") exit(1);
             let mode  = getenv("UMODE");
             let pkg   = getenv("UPKG");
@@ -1084,11 +1150,14 @@ github_find_asset() {
                         exit(0);
                     }
 
-                    // Имя ассета должно содержать имя пакета
+                    // Имя ассета должно содержать имя пакета (приоритет точному префиксу pkg[-_.])
                     if (index(name, pkg) < 0) continue;
 
                     let ctx = tag + " " + rname + " " + name;
                     let score = 0;
+                    if (index(name, pkg + "-") == 0 || index(name, pkg + "_") == 0 || index(name, pkg + ".") == 0) {
+                        score += 5;
+                    }
 
                     if (mode == "kernel") {
                         let ok_ver = (tver != "" && index(ctx, tver) >= 0);
@@ -1112,21 +1181,30 @@ github_find_asset() {
                         if (ok_arch) score += 10;
                     } else {
                         // Режим exact_version: ищем именно установленную версию
+                        // (или ассет релиза текущей версии OpenWrt FROM_VERSION — далее версия строго проверяется через apk adbdump)
                         let ok_exact = (iver != "" && index(ctx, iver) >= 0);
                         let ok_base  = (ibase != "" && index(ctx, ibase) >= 0);
-                        if (!ok_exact && !ok_base) continue;
+                        let ok_fver  = (fver != "" && index(ctx, fver) >= 0);
+                        if (!ok_exact && !ok_base && !ok_fver) continue;
                         if (ok_exact) score += 25;
-                        else score += 10;
+                        else if (ok_base) score += 10;
+                        else score += 5;
 
+                        let ok_tgt = (tmain != "" && tsub != "" && index(ctx, tmain) >= 0 && index(ctx, tsub) >= 0);
                         if (arch != "" && index(name, arch) >= 0) {
                             score += 15;
+                            if (ok_tgt) score += 5;
+                        } else if (ok_tgt) {
+                            score += 12;
                         } else if (match(name, /(all|noarch)/)) {
                             score += 10;
                         } else if (match(name, /(x86_64|aarch64_|mips|arm_|riscv64|i386)/)) {
                             // Чужая архитектура — пропускаем
                             continue;
-                        } else {
+                        } else if (ok_exact || ok_base) {
                             score += 5;
+                        } else {
+                            continue;
                         }
                     }
 
@@ -1211,6 +1289,9 @@ github_find_asset() {
                     if (index(an, pkg) == 0) continue
                     ctx = tg " " an
                     score = 0
+                    if (index(an, pkg "-") == 1 || index(an, pkg "_") == 1 || index(an, pkg ".") == 1) {
+                        score += 5
+                    }
                     if (mode == "kernel") {
                         ok_v = (tver != "" && index(ctx, tver) > 0)
                         ok_k = (tkern != "" && index(ctx, tkern) > 0)
@@ -1230,12 +1311,24 @@ github_find_asset() {
                     } else {
                         ok_e = (iver != "" && index(ctx, iver) > 0)
                         ok_b = (ibase != "" && index(ctx, ibase) > 0)
-                        if (!ok_e && !ok_b) continue
-                        score += (ok_e ? 25 : 10)
-                        if (arch != "" && index(an, arch) > 0) score += 15
-                        else if (an ~ /(all|noarch)/) score += 10
-                        else if (an ~ /(x86_64|aarch64_|mips|arm_|riscv64|i386)/) continue
-                        else score += 5
+                        ok_f = (fver != "" && index(ctx, fver) > 0)
+                        if (!ok_e && !ok_b && !ok_f) continue
+                        score += (ok_e ? 25 : (ok_b ? 10 : 5))
+                        ok_t = (tmain != "" && tsub != "" && index(ctx, tmain) > 0 && index(ctx, tsub) > 0)
+                        if (arch != "" && index(an, arch) > 0) {
+                            score += 15
+                            if (ok_t) score += 5
+                        } else if (ok_t) {
+                            score += 12
+                        } else if (an ~ /(all|noarch)/) {
+                            score += 10
+                        } else if (an ~ /(x86_64|aarch64_|mips|arm_|riscv64|i386)/) {
+                            continue
+                        } else if (ok_e || ok_b) {
+                            score += 5
+                        } else {
+                            continue
+                        }
                     }
                     if (score > best_score) {
                         best_score = score
@@ -1274,6 +1367,31 @@ lookup_source_rules() {
     done < "${SOURCES_FILE}"
 }
 
+# Извлечение краткой причины сбоя из stderr команды apk fetch
+log_apk_fetch_error() {
+    _pkg_spec="$1"
+    _err_file="$2"
+    _ctx_label="$3"
+    [ -s "${_err_file}" ] || return 0
+    _err_summary="$(awk 'NF { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; n++; if (n >= 2) exit }' "${_err_file}" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+    [ -n "${_err_summary}" ] || return 0
+    case "${_err_summary}" in
+        *UNTRUSTED*|*signature*|*key*)
+            log_warn "apk fetch (${_pkg_spec}, ${_ctx_label}): ${_err_summary}"
+            if [ "${ALLOW_UNTRUSTED_FEEDS}" -ne 1 ]; then
+                log_warn "Ключ подписи фида отсутствует или не совпадает в ${ETC_DIR}/apk/keys/ (можно установить .pem ключ фида; далее пробуем GitHub Releases с проверкой SHA-256)."
+            fi
+            ;;
+        *)
+            if [ "${_ctx_label}" = "default-feeds" ]; then
+                log_info "apk fetch (${_pkg_spec}): ${_err_summary}"
+            else
+                log_warn "apk fetch (${_pkg_spec}, ${_ctx_label}): ${_err_summary}"
+            fi
+            ;;
+    esac
+}
+
 # Скачивание пакета из указанного URL apk-фида во временный каталог.
 # Устанавливает LAST_FETCH_TRUSTED=1 при успешной проверке криптоподписи индекса apk.
 fetch_from_feed_url() {
@@ -1281,18 +1399,22 @@ fetch_from_feed_url() {
     _pkg_spec="$2"
     _stage_dir="$3"
     _tmp_repo="${TMP_DIR}/upgrader-feed-$$.list"
+    _err_file="${TMP_DIR}/upgrader-apk-err-$$.log"
     printf '%s\n' "${_feed_url}" > "${_tmp_repo}"
+    : > "${_err_file}"
     LAST_FETCH_TRUSTED=0
     _rc=1
-    if apk fetch --repositories-file "${_tmp_repo}" --output "${_stage_dir}" "${_pkg_spec}" >/dev/null 2>&1; then
+    if apk --no-cache --repositories-file "${_tmp_repo}" fetch --output "${_stage_dir}" "${_pkg_spec}" >/dev/null 2>"${_err_file}"; then
         LAST_FETCH_TRUSTED=1
         _rc=0
     elif [ "${ALLOW_UNTRUSTED_FEEDS}" -eq 1 ] && \
-         apk fetch --allow-untrusted --repositories-file "${_tmp_repo}" --output "${_stage_dir}" "${_pkg_spec}" >/dev/null 2>&1; then
+         apk --no-cache --allow-untrusted --repositories-file "${_tmp_repo}" fetch --output "${_stage_dir}" "${_pkg_spec}" >/dev/null 2>"${_err_file}"; then
         LAST_FETCH_TRUSTED=0
         _rc=0
+    else
+        log_apk_fetch_error "${_pkg_spec}" "${_err_file}" "${_feed_url}"
     fi
-    rm -f "${_tmp_repo}"
+    rm -f "${_tmp_repo}" "${_err_file}"
     return "${_rc}"
 }
 
@@ -1300,15 +1422,22 @@ fetch_from_feed_url() {
 fetch_from_default_feeds() {
     _pkg_spec="$1"
     _stage_dir="$2"
+    _err_file="${TMP_DIR}/upgrader-apk-def-err-$$.log"
+    : > "${_err_file}"
     LAST_FETCH_TRUSTED=0
-    if apk fetch --output "${_stage_dir}" "${_pkg_spec}" >/dev/null 2>&1; then
+    if apk --no-cache fetch --output "${_stage_dir}" "${_pkg_spec}" >/dev/null 2>"${_err_file}"; then
         LAST_FETCH_TRUSTED=1
+        rm -f "${_err_file}"
         return 0
     elif [ "${ALLOW_UNTRUSTED_FEEDS}" -eq 1 ] && \
-         apk fetch --allow-untrusted --output "${_stage_dir}" "${_pkg_spec}" >/dev/null 2>&1; then
+         apk --no-cache --allow-untrusted fetch --output "${_stage_dir}" "${_pkg_spec}" >/dev/null 2>"${_err_file}"; then
         LAST_FETCH_TRUSTED=0
+        rm -f "${_err_file}"
         return 0
+    else
+        log_apk_fetch_error "${_pkg_spec}" "${_err_file}" "default-feeds"
     fi
+    rm -f "${_err_file}"
     return 1
 }
 
@@ -1491,28 +1620,36 @@ resolve_kernel_dependent_pkg() {
         return 0
     fi
 
-    # 4. Автообнаружение GitHub-репозитория из метаданных установленного пакета (`apk info -w`)
-    _gh_repo="$(github_extract_repo_from_webpage "${_pkg}")"
-    if [ -n "${_gh_repo}" ]; then
-        log_info "Обнаружен GitHub-источник пакета '${_pkg}' из метаданных apk: ${_gh_repo}"
-        _found="$(github_find_asset "${_gh_repo}" "kernel" "${_pkg}" "${_inst_ver}" "" || true)"
-        if [ -n "${_found}" ]; then
-            _aname="$(printf '%s' "${_found}" | cut -f1)"
-            _aurl="$(printf '%s' "${_found}" | cut -f2)"
-            _adigest="$(printf '%s' "${_found}" | cut -f3)"
-            _asums="$(printf '%s' "${_found}" | cut -f4)"
-            log_info "Найден подходящий ассет на GitHub (${_gh_repo}): ${_aname}"
-            if http_get_file "${_aurl}" "${_stage}/${_aname}" 0 && \
-               verify_apk_sha256 "${_stage}/${_aname}" "${_adigest}" "${_asums}" "github-auto:${_gh_repo}" && \
-               verify_kernel_apk "${_stage}/${_aname}" "${_pkg}"; then
-                mv "${_stage}/${_aname}" "${_dest_dir}/"
-                RESOLVED_FILE="${_aname}"
-                RESOLVED_SRC="github-auto:${_gh_repo}"
-                RESOLVED_SHA256="${VERIFIED_APK_SHA256}"
-                rm -rf "${_stage}"
-                return 0
+    # 4. Автообнаружение GitHub-репозитория из метаданных пакета (`apk info -w`) и сторонних фидов (*.github.io)
+    _gh_candidates="${_stage}/gh-candidates.txt"
+    {
+        github_extract_repo_from_webpage "${_pkg}"
+        github_extract_repos_from_feeds
+    } | awk 'NF && !seen[tolower($0)]++' > "${_gh_candidates}"
+    if [ -s "${_gh_candidates}" ]; then
+        while IFS= read -r _gh_repo; do
+            [ -n "${_gh_repo}" ] || continue
+            log_info "Проверяем автообнаруженный GitHub-источник для '${_pkg}': ${_gh_repo}"
+            _found="$(github_find_asset "${_gh_repo}" "kernel" "${_pkg}" "${_inst_ver}" "" || true)"
+            if [ -n "${_found}" ]; then
+                _aname="$(printf '%s' "${_found}" | cut -f1)"
+                _aurl="$(printf '%s' "${_found}" | cut -f2)"
+                _adigest="$(printf '%s' "${_found}" | cut -f3)"
+                _asums="$(printf '%s' "${_found}" | cut -f4)"
+                log_info "Найден подходящий ассет на GitHub (${_gh_repo}): ${_aname}"
+                rm -f "${_stage}/${_aname}" 2>/dev/null || true
+                if http_get_file "${_aurl}" "${_stage}/${_aname}" 0 && \
+                   verify_apk_sha256 "${_stage}/${_aname}" "${_adigest}" "${_asums}" "github-auto:${_gh_repo}" && \
+                   verify_kernel_apk "${_stage}/${_aname}" "${_pkg}"; then
+                    mv "${_stage}/${_aname}" "${_dest_dir}/"
+                    RESOLVED_FILE="${_aname}"
+                    RESOLVED_SRC="github-auto:${_gh_repo}"
+                    RESOLVED_SHA256="${VERIFIED_APK_SHA256}"
+                    rm -rf "${_stage}"
+                    return 0
+                fi
             fi
-        fi
+        done < "${_gh_candidates}"
     fi
 
     # 5. Пересборка ТОЙ ЖЕ версии OpenWrt и ТОГО ЖЕ ядра (например с --force)
@@ -1659,26 +1796,36 @@ resolve_kernel_independent_pkg() {
         done < "${_rules_file}"
     fi
 
-    # 4. Автообнаружение GitHub-репозитория из `apk info -w` для поиска точной установленной версии
-    _gh_repo="$(github_extract_repo_from_webpage "${_pkg}")"
-    if [ -n "${_gh_repo}" ] && [ -n "${_inst_ver}" ]; then
-        _found="$(github_find_asset "${_gh_repo}" "exact_version" "${_pkg}" "${_inst_ver}" "" || true)"
-        if [ -n "${_found}" ]; then
-            _aname="$(printf '%s' "${_found}" | cut -f1)"
-            _aurl="$(printf '%s' "${_found}" | cut -f2)"
-            _adigest="$(printf '%s' "${_found}" | cut -f3)"
-            _asums="$(printf '%s' "${_found}" | cut -f4)"
-            log_info "Найдена установленная версия в GitHub Releases (${_gh_repo}): ${_aname}"
-            if http_get_file "${_aurl}" "${_stage}/${_aname}" 0 && \
-               verify_apk_sha256 "${_stage}/${_aname}" "${_adigest}" "${_asums}" "github-auto:${_gh_repo}" && \
-               verify_exact_version_apk "${_stage}/${_aname}" "${_pkg}" "${_inst_ver}"; then
-                mv "${_stage}/${_aname}" "${PKG_DIR}/"
-                RESOLVED_FILE="${_aname}"
-                RESOLVED_SRC="github-auto:${_gh_repo}(exact)"
-                RESOLVED_SHA256="${VERIFIED_APK_SHA256}"
-                rm -rf "${_stage}"
-                return 0
-            fi
+    # 4. Автообнаружение GitHub-репозитория из `apk info -w` и сторонних фидов (*.github.io) для точной установленной версии
+    if [ -n "${_inst_ver}" ]; then
+        _gh_candidates="${_stage}/gh-candidates.txt"
+        {
+            github_extract_repo_from_webpage "${_pkg}"
+            github_extract_repos_from_feeds
+        } | awk 'NF && !seen[tolower($0)]++' > "${_gh_candidates}"
+        if [ -s "${_gh_candidates}" ]; then
+            while IFS= read -r _gh_repo; do
+                [ -n "${_gh_repo}" ] || continue
+                _found="$(github_find_asset "${_gh_repo}" "exact_version" "${_pkg}" "${_inst_ver}" "" || true)"
+                if [ -n "${_found}" ]; then
+                    _aname="$(printf '%s' "${_found}" | cut -f1)"
+                    _aurl="$(printf '%s' "${_found}" | cut -f2)"
+                    _adigest="$(printf '%s' "${_found}" | cut -f3)"
+                    _asums="$(printf '%s' "${_found}" | cut -f4)"
+                    log_info "Найдена установленная версия в GitHub Releases (${_gh_repo}): ${_aname}"
+                    rm -f "${_stage}/${_aname}" 2>/dev/null || true
+                    if http_get_file "${_aurl}" "${_stage}/${_aname}" 0 && \
+                       verify_apk_sha256 "${_stage}/${_aname}" "${_adigest}" "${_asums}" "github-auto:${_gh_repo}" && \
+                       verify_exact_version_apk "${_stage}/${_aname}" "${_pkg}" "${_inst_ver}"; then
+                        mv "${_stage}/${_aname}" "${PKG_DIR}/"
+                        RESOLVED_FILE="${_aname}"
+                        RESOLVED_SRC="github-auto:${_gh_repo}(exact)"
+                        RESOLVED_SHA256="${VERIFIED_APK_SHA256}"
+                        rm -rf "${_stage}"
+                        return 0
+                    fi
+                fi
+            done < "${_gh_candidates}"
         fi
     fi
 
@@ -1817,7 +1964,15 @@ register_sysupgrade_paths() {
         printf '%s\n' "${INIT_SCRIPT}"
         printf '%s\n' "${RC_LINK}"
         printf '%s\n' "${UCI_DEFAULTS_HOOK}"
-        [ -f "${ETC_DIR}/apk/repositories.d/customfeeds.list" ] && printf '%s\n' "${ETC_DIR}/apk/repositories.d/customfeeds.list"
+        if [ -d "${ETC_DIR}/apk/repositories.d" ]; then
+            for _rlist in "${ETC_DIR}/apk/repositories.d"/*.list; do
+                [ -f "${_rlist}" ] || continue
+                case "$(basename "${_rlist}")" in
+                    distfeeds.list) continue ;;
+                esac
+                printf '%s\n' "${_rlist}"
+            done
+        fi
         [ -d "${ETC_DIR}/apk/keys" ] && printf '%s\n' "${ETC_DIR}/apk/keys"
         printf '%s\n' "${SYSUPGRADE_MARKER_END}"
     } >> "${SYSUPGRADE_CONF}"
@@ -2033,9 +2188,9 @@ preflight_checks() {
         die "Недостаточно свободной флеш-памяти в ${_flash_mnt}: ${_flash_free} KiB < ${MIN_FREE_FLASH_KB} KiB."
     fi
 
-    # Проверка доступности ASU-сервера
+    # Проверка доступности ASU-сервера (без --spider из-за известной особенности uclient-fetch на HEAD-ответах)
     if command -v uclient-fetch >/dev/null 2>&1; then
-        if ! uclient-fetch -q --spider -T 10 "https://${TEST_HOST}/" 2>/dev/null; then
+        if ! uclient-fetch -q -T 10 -O /dev/null "https://${TEST_HOST}/" 2>/dev/null; then
             log_warn "Не удалось проверить доступность https://${TEST_HOST}/ через uclient-fetch (owut попробует подключиться сам)."
         else
             log_ok "Сервер сборки https://${TEST_HOST}/ доступен."

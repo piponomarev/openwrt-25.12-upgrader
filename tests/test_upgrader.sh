@@ -279,9 +279,16 @@ while [ \$# -gt 0 ]; do
 done
 
 case "\$URL" in
-    *"/repos/Slava-Shchipunov/awg-openwrt/releases"*)
+    *"/repos/Slava-Shchipunov/awg-openwrt/releases/tags/v25.12.7"*|*"/repos/slava-shchipunov/awg-openwrt/releases/tags/v25.12.7"*)
         cp "${MOCK_GH_DIR}/releases_Slava-Shchipunov_awg-openwrt.json" "\$OUT"
         exit 0
+        ;;
+    *"/repos/Slava-Shchipunov/awg-openwrt/releases"*|*"/repos/slava-shchipunov/awg-openwrt/releases"*)
+        cp "${MOCK_GH_DIR}/releases_Slava-Shchipunov_awg-openwrt.json" "\$OUT"
+        exit 0
+        ;;
+    *"/repos/vendor/auto-kmod/releases/tags/"*)
+        exit 1
         ;;
     *"/repos/vendor/auto-kmod/releases"*)
         cp "${MOCK_GH_DIR}/releases_vendor_auto-kmod.json" "\$OUT"
@@ -291,9 +298,15 @@ case "\$URL" in
         cp "${MOCK_GH_DIR}/releases_vendor_gh-exact-tool.json" "\$OUT"
         exit 0
         ;;
+    *"/repos/vendor/bad-kmod/releases/tags/"*)
+        exit 1
+        ;;
     *"/repos/vendor/bad-kmod/releases"*)
         cp "${MOCK_GH_DIR}/releases_vendor_bad-kmod.json" "\$OUT"
         exit 0
+        ;;
+    *"/repos/vendor/old-kmod/releases/tags/"*)
+        exit 1
         ;;
     *"/repos/vendor/old-kmod/releases"*)
         cp "${MOCK_GH_DIR}/releases_vendor_old-kmod.json" "\$OUT"
@@ -434,7 +447,17 @@ chmod +x "${MOCK_BIN}/uci"
 cat > "${MOCK_BIN}/apk" <<EOF
 #!/bin/sh
 STATE="${MOCK_STATE}"
-case "\$1" in
+REPO_FILE=""
+ALLOW_UNTRUSTED=0
+while [ \$# -gt 0 ]; do
+    case "\$1" in
+        --no-cache|--update-cache|-U|--no-network) shift ;;
+        --allow-untrusted) ALLOW_UNTRUSTED=1; shift ;;
+        --repositories-file) REPO_FILE="\$2"; shift 2 ;;
+        *) break ;;
+    esac
+done
+case "\${1:-}" in
     --print-arch)
         printf 'aarch64_cortex-a53\n'
         exit 0
@@ -500,11 +523,16 @@ case "\$1" in
         while [ \$# -gt 0 ]; do
             case "\$1" in
                 --output|-o) out="\$2"; shift 2 ;;
-                --repositories-file) shift 2 ;;
-                --allow-untrusted) shift ;;
+                --repositories-file) REPO_FILE="\$2"; shift 2 ;;
+                --allow-untrusted) ALLOW_UNTRUSTED=1; shift ;;
+                --no-cache) shift ;;
                 *) spec="\$1"; shift ;;
             esac
         done
+        if [ -n "\${REPO_FILE}" ] && grep -q 'github.io' "\${REPO_FILE}" 2>/dev/null && [ "\${ALLOW_UNTRUSTED}" -eq 0 ]; then
+            printf 'WARNING: fetching %s: UNTRUSTED signature\n' "\$(cat "\${REPO_FILE}")" >&2
+            exit 1
+        fi
         case "\$spec" in
             zapret=70.2-r1)
                 cat > "\${out}/zapret-70.2-r1.apk" <<'APK'
@@ -1060,4 +1088,43 @@ if grep -q -- '--version-to 25.12.7' "${MOCK_STATE}/owut_calls.log"; then
 fi
 echo "PASS: new CLI target version 25.12.8 preserved across repeat run!"
 
-echo "=== ALL V1.1.2 TESTS PASSED ==="
+echo "=== [TEST 6] v1.1.3: github.io feed auto-discovery + apk fetch stderr diagnostics + custom *.list preservation ==="
+# Имитируем реальный роутер Zra1Home:
+# - В /etc/apk/repositories.d/awg.list есть фид https://slava-shchipunov.github.io/awg-openwrt/25.12.6/mediatek/filogic/packages.adb
+# - В sources.conf НЕТ правила для kmod-amneziawg (и apk info -w НЕ содержит github.com)
+# - apk fetch на сдвинутом фиде падает с UNTRUSTED signature (ключ не установлен)
+# Ожидаем:
+#   1) В логе видна причина сбоя apk fetch (UNTRUSTED signature)
+#   2) Скрипт автоматически извлекает slava-shchipunov/awg-openwrt из awg.list,
+#      скачивает релиз с GitHub, проверяет SHA-256 digest и метаданные apk adbdump
+#   3) awg.list добавляется в /etc/sysupgrade.conf
+printf '25.12.6\n' > "${MOCK_STATE}/version"
+printf 'r33311-981c978eff\n' > "${MOCK_STATE}/revision"
+printf '6.12.112\n' > "${MOCK_STATE}/kernel"
+printf 'glinet,gl-mt6000\n' > "${MOCK_STATE}/board_name"
+cat > "${MOCK_STATE}/installed_pkgs" <<'EOF'
+base-files 1640-r1
+dnsmasq 2.92-r1
+dropbear 2026.90-r1
+kernel 6.12.112~oldvermagic-r1
+libcustom 1.0-r1
+libnested 0.3-r1
+owut 2026.11.08-r1
+zapret 70.2-r1
+custom-vpn 2.1-r1
+gh-exact-tool 1.4.0-r1
+kmod-amneziawg 6.12.112.1.0.20260101-r1
+kmod-auto-gh 6.12.112.0.5-r1
+EOF
+printf 'https://slava-shchipunov.github.io/awg-openwrt/25.12.6/mediatek/filogic/packages.adb\n' > "${FAKE_ETC}/apk/repositories.d/awg.list"
+: > "${FAKE_BASE}/sources.conf"
+rm -f "${FAKE_BASE}/custom-apks"/kmod-amneziawg* "${FAKE_BASE}/logs/upgrader.log"
+
+${TEST_SHELL:-/bin/dash} "${FAKE_BASE}/openwrt-upgrader.sh" start --dry-run
+grep -q 'UNTRUSTED signature' "${FAKE_BASE}/logs/upgrader.log"
+grep -q 'github-auto:slava-shchipunov/awg-openwrt' "${FAKE_BASE}/logs/upgrader.log"
+grep -q "${FAKE_ETC}/apk/repositories.d/awg.list" "${FAKE_ETC}/sysupgrade.conf"
+grep -q 'kmod-amneziawg_25.12.7_6.12.115_mediatek_filogic_aarch64_cortex-a53.apk' "${FAKE_BASE}/state/packages.sha256"
+echo "PASS: github.io feed auto-discovered slava-shchipunov/awg-openwrt, surfaced UNTRUSTED stderr, and registered awg.list!"
+
+echo "=== ALL V1.1.3 TESTS PASSED ==="
